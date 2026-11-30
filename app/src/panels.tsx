@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { GameOverDialog } from "./games/GameOverDialog";
 import {
   Alert,
   Box,
@@ -1701,6 +1702,7 @@ export function SnakeGame() {
   const [score, setScore] = useState(0);
   const [best, setBest] = useState(() => Number(localStorage.getItem("peerchat.snake.best") || "0"));
   const [alive, setAlive] = useState(true);
+  const [resultDismissed, setResultDismissed] = useState(false);
   const [tick, setTick] = useState(0);
   const [speed, setSpeed] = useState<SnakeSpeed>(() => {
     const raw = localStorage.getItem("peerchat.snake.speed");
@@ -1844,10 +1846,23 @@ export function SnakeGame() {
         {cells}
       </Box>
       {!alive && (
-        <Button sx={{ mt: 1 }} variant="contained" onClick={restart}>
+        <Button sx={{ mt: 1 }} variant="contained" onClick={() => { setResultDismissed(false); restart(); }}>
           Play again
         </Button>
       )}
+      <GameOverDialog
+        open={!alive && !resultDismissed}
+        outcome="lose"
+        title="Game Over"
+        scoreText={`Score: ${score}`}
+        detail={`Best: ${best}`}
+        rematchLabel="Play again"
+        onClose={() => setResultDismissed(true)}
+        onRematch={() => {
+          setResultDismissed(false);
+          restart();
+        }}
+      />
     </Box>
   );
 }

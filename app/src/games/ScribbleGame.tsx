@@ -42,6 +42,7 @@ import {
   type ScribbleSyncPayload,
 } from "./scribble";
 import { ScribbleCanvas, type ScribbleStrokeBatch } from "./ScribbleCanvas";
+import { GameOverDialog, TurnBanner, type GameOutcome } from "./GameOverDialog";
 import type { GameDispatchFn, GameSendFn, PendingGameInvite } from "./gameTypes";
 
 export type ScribbleStrokeDispatchFn = (fromId: string, payload: ScribbleSyncPayload) => void;
@@ -186,6 +187,12 @@ export function ScribbleGame({
     { id: string; fromId: string; text: string; ok: boolean; at: number }[]
   >([]);
   const [waitingNextRound, setWaitingNextRound] = useState(false);
+  const [resultDismissed, setResultDismissed] = useState(false);
+  const guessInputRef = useRef<HTMLInputElement | null>(null);
+  const scribbleOver = mpPhase === "done" || state.phase === "match_over";
+  useEffect(() => {
+    if (!scribbleOver) setResultDismissed(false);
+  }, [scribbleOver]);
 
   const canvasInboundRef = useRef<((p: ScribbleSyncPayload) => void) | null>(null);
   const syncInFlight = useRef(false);
@@ -952,6 +959,13 @@ export function ScribbleGame({
   const iAmGuesser =
     state.phase === "drawing" && state.drawerId && state.drawerId !== myId;
 
+  // Auto-focus the guess input when a new round starts for the guesser.
+  useEffect(() => {
+    if (iAmGuesser) {
+      window.setTimeout(() => guessInputRef.current?.focus(), 60);
+    }
+  }, [iAmGuesser, state.round]);
+
   const onStrokeBatch = useCallback(
     (batch: ScribbleStrokeBatch) => {
       if (!iAmDrawer || !matchIdRef.current) return;
@@ -1104,23 +1118,34 @@ export function ScribbleGame({
               gap: 1.5,
             }}
           >
-            <Stack direction="row" alignItems="center" spacing={1} flexWrap="wrap">
-              <Typography variant="body2" color="text.secondary">
-                Round {state.round || "—"} ·{" "}
-                {waitingNextRound && state.phase !== "drawing" && state.phase !== "match_over"
+            <TurnBanner
+              yourTurn={Boolean(iAmDrawer || iAmGuesser)}
+              tone={iAmDrawer ? "primary" : iAmGuesser ? "warning" : "neutral"}
+              label={
+                waitingNextRound && state.phase !== "drawing" && state.phase !== "match_over"
                   ? "Next round…"
-                  : state.phase === "drawing"
-                    ? iAmDrawer
-                      ? "You draw"
-                      : `${opponent?.display_name || "They"} draw`
-                    : state.phase === "round_over"
-                      ? "Round over"
-                      : state.phase === "match_over"
-                        ? "Match over"
-                        : waitingNextRound
-                          ? "Next round…"
-                          : "Get ready"}
-              </Typography>
+                  : iAmDrawer
+                    ? `Your turn to draw${state.word ? `: ${state.word.toUpperCase()}` : ""}`
+                    : iAmGuesser
+                      ? `Guess the word! (${opponent?.display_name || "Peer"} is drawing)`
+                      : state.phase === "round_over"
+                        ? state.revealedWord
+                          ? `Round over — word was "${state.revealedWord}"`
+                          : "Round over"
+                        : state.phase === "match_over"
+                          ? "Match over"
+                          : "Get ready…"
+              }
+              hint={
+                secondsLeft != null && state.phase === "drawing"
+                  ? `Round ${state.round || 1} · ${secondsLeft}s left`
+                  : state.round
+                    ? `Round ${state.round}`
+                    : undefined
+              }
+            />
+
+            <Stack direction="row" alignItems="center" spacing={1} flexWrap="wrap">
               {secondsLeft != null && state.phase === "drawing" && (
                 <Chip
                   size="small"
@@ -1129,7 +1154,12 @@ export function ScribbleGame({
                 />
               )}
               {iAmDrawer && state.word && (
-                <Chip size="small" color="secondary" label={`Word: ${state.word}`} />
+                <Chip
+                  size="medium"
+                  color="secondary"
+                  label={`Word: ${state.word}`}
+                  sx={{ fontWeight: 800, fontSize: "0.9rem" }}
+                />
               )}
               {state.revealedWord && (
                 <Chip size="small" label={`It was: ${state.revealedWord}`} />
@@ -1279,26 +1309,33 @@ export function ScribbleGame({
             <Box
               sx={{
                 px: 1.5,
-                py: 1,
-                borderTop: 1,
-                borderColor: "divider",
+                py: 1.25,
+                borderTop: iAmGuesser ? "2px solid" : "1px solid",
+                borderColor: iAmGuesser ? "warning.main" : "divider",
+                bgcolor: iAmGuesser ? "action.hover" : "transparent",
               }}
             >
               {iAmGuesser ? (
-                <Stack direction="row" spacing={1}>
-                  <TextField
-                    size="small"
-                    fullWidth
-                    placeholder="Type your guess…"
-                    value={guessText}
-                    onChange={(e) => setGuessText(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") void submitGuess();
-                    }}
-                  />
-                  <Button variant="contained" onClick={() => void submitGuess()}>
-                    Send
-                  </Button>
+                <Stack spacing={0.75}>
+                  <Typography variant="caption" fontWeight={800} color="warning.main">
+                    GUESS THE WORD
+                  </Typography>
+                  <Stack direction="row" spacing={1}>
+                    <TextField
+                      inputRef={guessInputRef}
+                      size="small"
+                      fullWidth
+                      placeholder="Type your guess…"
+                      value={guessText}
+                      onChange={(e) => setGuessText(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") void submitGuess();
+                      }}
+                    />
+                    <Button variant="contained" color="warning" onClick={() => void submitGuess()}>
+                      Send
+                    </Button>
+                  </Stack>
                 </Stack>
               ) : (
                 <Typography variant="caption" color="text.secondary">
@@ -1319,6 +1356,26 @@ export function ScribbleGame({
         peers={peers}
         onPick={handleInvite}
         onClose={() => setPickerOpen(false)}
+      />
+
+      <GameOverDialog
+        open={scribbleOver && !resultDismissed}
+        outcome={
+          (state.myScore > state.theirScore
+            ? "win"
+            : state.myScore < state.theirScore
+              ? "lose"
+              : "draw") as GameOutcome
+        }
+        scoreText={`You ${state.myScore} – ${state.theirScore} ${opponent?.display_name || "Peer"}`}
+        detail={mpError || `After ${state.round || 1} round${state.round === 1 ? "" : "s"}`}
+        rematchLabel="Rematch"
+        onClose={() => setResultDismissed(true)}
+        onRematch={() => {
+          setResultDismissed(false);
+          void rematch();
+        }}
+        onLeave={() => void handleBack()}
       />
     </Box>
   );

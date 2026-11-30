@@ -42,6 +42,7 @@ import { newRpsState, rpsResolveRound, type RpsState, type RpsMsg, type RpsChoic
 import { newDabState, dabMove, type DabState, type DabMsg, type EdgeId } from "./dab";
 import { new2048State, move2048, undo2048, type Direction } from "./g2048";
 import { newScribbleState, type ScribbleMsg } from "./scribble";
+import { GameOverDialog, TurnBanner, type GameOutcome } from "./GameOverDialog";
 import { SnakeGame } from "../panels";
 import { peerHasLanIp, type Peer } from "../peer";
 import {
@@ -901,6 +902,11 @@ function peerFromSession(peers: Peer[], id: string, name: string): Peer {
 function Game2048({ onBack }: { onBack: () => void }) {
   const savedBest = () => Number(localStorage.getItem("peerchat.2048.best") || "0");
   const [state, setState] = useState(() => new2048State(savedBest()));
+  const [resultDismissed, setResultDismissed] = useState(false);
+  const g2048Over = state.over || state.won;
+  useEffect(() => {
+    if (!g2048Over) setResultDismissed(false);
+  }, [g2048Over]);
 
   // Persist best score
   useEffect(() => {
@@ -1019,6 +1025,21 @@ function Game2048({ onBack }: { onBack: () => void }) {
       <Typography variant="caption" color="text.secondary" sx={{ mt: 1.5, display: "block" }}>
         Arrow keys or WASD to move tiles.
       </Typography>
+
+      <GameOverDialog
+        open={g2048Over && !resultDismissed}
+        outcome={state.won ? "win" : "lose"}
+        title={state.won ? "You Won!!" : "Game Over"}
+        scoreText={`Score: ${state.score}`}
+        detail={`Best: ${state.best}`}
+        rematchLabel="Play again"
+        onClose={() => setResultDismissed(true)}
+        onRematch={() => {
+          setResultDismissed(false);
+          restart();
+        }}
+        onLeave={onBack}
+      />
     </Box>
   );
 }
@@ -1465,6 +1486,34 @@ function TicTacToe({
   }
 
   const canMove = mode === "local" || (mpPhase === "playing" && state.turn === myRole);
+  const [resultDismissed, setResultDismissed] = useState(false);
+  const tttOver = state.winner !== null || (mode === "lan" && mpPhase === "done");
+  useEffect(() => {
+    if (!tttOver) setResultDismissed(false);
+  }, [tttOver]);
+
+  const tttOutcome: GameOutcome =
+    state.winner === "draw"
+      ? "draw"
+      : state.winner
+        ? mode === "local"
+          ? "win"
+          : state.winner === myRole
+            ? "win"
+            : "lose"
+        : "win"; // opponent resigned
+
+  const tttTitle =
+    state.winner === "draw"
+      ? "Draw!"
+      : state.winner
+        ? mode === "local"
+          ? `${state.winner} Wins!!`
+          : state.winner === myRole
+            ? "You Won!!"
+            : "You Lost"
+        : "You Won!!";
+
   const statusLabel = () => {
     if (state.winner === "draw") return "Draw!";
     if (state.winner) return mode === "local" ? `${state.winner} wins!` : (state.winner === myRole ? "You win!" : "You lose!");
@@ -1521,9 +1570,28 @@ function TicTacToe({
 
       {mpError && <Alert severity="warning" sx={{ mb: 1 }} onClose={() => setMpError("")}>{mpError}</Alert>}
 
-      <Typography variant="subtitle1" fontWeight={600} sx={{ mb: 1.5 }}>
-        {statusLabel()}
-      </Typography>
+      <Box sx={{ mb: 2, maxWidth: 360 }}>
+        <TurnBanner
+          yourTurn={!tttOver && canMove}
+          label={statusLabel()}
+          hint={
+            !tttOver && canMove
+              ? mode === "lan"
+                ? `You are ${myRole} — tap a square`
+                : `Tap a square for ${state.turn}`
+              : !tttOver && mode === "lan" && mpPhase === "playing"
+                ? "Waiting for opponent…"
+                : undefined
+          }
+          tone={
+            tttOver
+              ? "neutral"
+              : canMove
+                ? "success"
+                : "neutral"
+          }
+        />
+      </Box>
 
       {/* Board */}
       <Box
@@ -1568,11 +1636,32 @@ function TicTacToe({
         })}
       </Box>
 
-      {state.winner !== null && (
+      {(state.winner !== null || (mode === "lan" && mpPhase === "done")) && (
         <Button variant="contained" sx={{ mt: 2 }} onClick={handleRematch}>
           {mode === "lan" ? "Rematch" : "Play again"}
         </Button>
       )}
+
+      <GameOverDialog
+        open={tttOver && !resultDismissed}
+        outcome={tttOutcome}
+        title={tttTitle}
+        scoreText={
+          state.winner === "draw"
+            ? "Tie game"
+            : state.winner
+              ? `Winner: ${state.winner}`
+              : "Opponent left"
+        }
+        detail={mode === "lan" && opponent ? `vs ${opponent.display_name}` : "Local 2P"}
+        rematchLabel={mode === "lan" ? "Rematch" : "Play again"}
+        onClose={() => setResultDismissed(true)}
+        onRematch={() => {
+          setResultDismissed(false);
+          void handleRematch();
+        }}
+        onLeave={() => void handleTttBack()}
+      />
     </Box>
   );
 }
@@ -1615,8 +1704,13 @@ function RockPaperScissors({
   const pendingConsumed = useRef(false);
   const restored = useRef(false);
   const replayed = useRef(false);
+  const [resultDismissed, setResultDismissed] = useState(false);
 
   const roundNum = state.rounds.length;
+  const rpsOver = state.phase === "done" || (mode === "lan" && mpPhase === "done");
+  useEffect(() => {
+    if (!rpsOver) setResultDismissed(false);
+  }, [rpsOver]);
 
   useEffect(() => {
     if (restored.current || pendingInvite) return;
@@ -2121,12 +2215,19 @@ function RockPaperScissors({
       {/* LAN multiplayer UI */}
       {mode === "lan" && mpPhase === "playing" && (
         <Stack spacing={2}>
-          {theyCommitted && !myChoice && (
-            <Alert severity="info">{opponent?.display_name} has chosen — now you go!</Alert>
-          )}
-          {myChoice && !theirReveal && (
-            <Alert severity="info">You chose {CHOICE_EMOJI[myChoice]}. Waiting for {opponent?.display_name}…</Alert>
-          )}
+          <Box sx={{ maxWidth: 420 }}>
+            <TurnBanner
+              yourTurn={!myChoice}
+              label={
+                !myChoice
+                  ? theyCommitted
+                    ? `Your turn — ${opponent?.display_name || "Peer"} has chosen!`
+                    : "Your turn — pick Rock, Paper, or Scissors"
+                  : `Waiting for ${opponent?.display_name || "peer"}…`
+              }
+              hint={myChoice ? `You picked ${CHOICE_EMOJI[myChoice]}` : `Round ${state.rounds.length + 1} of ${format}`}
+            />
+          </Box>
           {!myChoice && (
             <Stack direction="row" spacing={1}>
               {(["rock", "paper", "scissors"] as RpsChoice[]).map((c) => (
@@ -2207,6 +2308,41 @@ function RockPaperScissors({
       {mode === "local" && localRevealed && state.phase === "choosing" && !winnerLabel() && (
         <Button variant="outlined" sx={{ mt: 1 }} onClick={localNext}>Next round</Button>
       )}
+
+      <GameOverDialog
+        open={rpsOver && !resultDismissed}
+        outcome={
+          state.myScore > state.theirScore
+            ? "win"
+            : state.myScore < state.theirScore
+              ? "lose"
+              : state.phase === "done"
+                ? "draw"
+                : "win"
+        }
+        title={
+          state.myScore > state.theirScore
+            ? mode === "local"
+              ? "Player 1 Won!!"
+              : "You Won!!"
+            : state.myScore < state.theirScore
+              ? mode === "local"
+                ? "Player 2 Won!!"
+                : "You Lost"
+              : state.phase === "done"
+                ? "Draw!"
+                : "You Won!!"
+        }
+        scoreText={`${mode === "local" ? "P1" : "You"} ${state.myScore} – ${state.theirScore} ${mode === "local" ? "P2" : opponent?.display_name || "Them"}`}
+        detail={`Best of ${format}`}
+        rematchLabel={mode === "lan" ? "Rematch" : "Play again"}
+        onClose={() => setResultDismissed(true)}
+        onRematch={() => {
+          setResultDismissed(false);
+          void rematch();
+        }}
+        onLeave={() => void handleRpsBack()}
+      />
     </Box>
   );
 }
@@ -2248,9 +2384,14 @@ function DotsAndBoxes({
   const [inboundInvite, setInboundInvite] = useState<{ from: Peer; matchId: string; rows: number; cols: number } | null>(null);
   const [mpError, setMpError] = useState("");
   const [resyncTick, setResyncTick] = useState(0);
+  const [resultDismissed, setResultDismissed] = useState(false);
   const pendingConsumed = useRef(false);
   const restored = useRef(false);
   const replayed = useRef(false);
+  const dabOver = state.done || (mode === "lan" && mpPhase === "done");
+  useEffect(() => {
+    if (!dabOver) setResultDismissed(false);
+  }, [dabOver]);
 
   const sendMsg = useCallback(
     async (payload: DabMsg) => {
@@ -2827,19 +2968,30 @@ function DotsAndBoxes({
         </Alert>
       )}
 
-      <Stack direction="row" spacing={3} sx={{ mb: 2 }}>
+      <Stack direction="row" spacing={3} sx={{ mb: 1.5 }}>
         <Typography fontWeight={700} sx={{ color: playerColor.A }}>
           {playerLabel("A")}: {state.scoreA}
         </Typography>
         <Typography fontWeight={700} sx={{ color: playerColor.B }}>
           {playerLabel("B")}: {state.scoreB}
         </Typography>
-        {!state.done && mpPhase !== "inviting" && (
-          <Typography variant="caption" color="text.secondary" alignSelf="center">
-            {canMove ? `${playerLabel(state.turn)}'s turn` : `Waiting for ${opponent?.display_name}…`}
-          </Typography>
-        )}
       </Stack>
+
+      {!dabOver && mpPhase !== "inviting" && (
+        <Box sx={{ mb: 2, maxWidth: 400 }}>
+          <TurnBanner
+            yourTurn={canMove}
+            label={
+              canMove
+                ? mode === "lan"
+                  ? "Your turn"
+                  : `${playerLabel(state.turn)}'s turn`
+                : `${opponent?.display_name || "Opponent"}'s turn`
+            }
+            hint={canMove ? "Click an edge to draw" : "Waiting for opponent…"}
+          />
+        </Box>
+      )}
 
       {/* SVG board */}
       <Box sx={{ overflow: "auto" }}>
@@ -2971,6 +3123,43 @@ function DotsAndBoxes({
           </Button>
         </Box>
       )}
+
+      <GameOverDialog
+        open={dabOver && !resultDismissed}
+        outcome={
+          !state.done
+            ? "win"
+            : state.scoreA === state.scoreB
+              ? "draw"
+              : mode === "local"
+                ? "win"
+                : (state.scoreA > state.scoreB && myPlayer === "A") ||
+                    (state.scoreB > state.scoreA && myPlayer === "B")
+                  ? "win"
+                  : "lose"
+        }
+        title={
+          !state.done
+            ? "You Won!!"
+            : state.scoreA === state.scoreB
+              ? "Draw!"
+              : mode === "local"
+                ? `${state.scoreA > state.scoreB ? playerLabel("A") : playerLabel("B")} Wins!!`
+                : (state.scoreA > state.scoreB && myPlayer === "A") ||
+                    (state.scoreB > state.scoreA && myPlayer === "B")
+                  ? "You Won!!"
+                  : "You Lost"
+        }
+        scoreText={`${playerLabel("A")} ${state.scoreA} – ${state.scoreB} ${playerLabel("B")}`}
+        detail={!state.done ? "Opponent left" : `${rows}×${cols} board`}
+        rematchLabel={mode === "lan" ? "Rematch" : "Play again"}
+        onClose={() => setResultDismissed(true)}
+        onRematch={() => {
+          setResultDismissed(false);
+          void rematch();
+        }}
+        onLeave={() => void handleDabBack()}
+      />
     </Box>
   );
 }
