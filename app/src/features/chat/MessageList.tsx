@@ -9,7 +9,7 @@ import CloseRoundedIcon from "@mui/icons-material/CloseRounded";
 import DeleteOutlineIcon from "@mui/icons-material/DeleteOutlineRounded";
 import DoneIcon from "@mui/icons-material/DoneRounded";
 import DoneAllIcon from "@mui/icons-material/DoneAllRounded";
-import ForwardIcon from "@mui/icons-material/ForwardRounded";
+import ShortcutRoundedIcon from "@mui/icons-material/ShortcutRounded";
 import KeyboardArrowDownRoundedIcon from "@mui/icons-material/KeyboardArrowDownRounded";
 import OpenInNewIcon from "@mui/icons-material/OpenInNewRounded";
 import PushPinIcon from "@mui/icons-material/PushPinRounded";
@@ -731,7 +731,7 @@ function MessageListImpl({ vm }: { vm: ChatScreenVm }) {
                 spacing={0.35}
                 sx={{ mb: 0.25, color: "text.secondary", pr: 2 }}
               >
-                <ForwardIcon sx={{ fontSize: 13, transform: "scaleX(-1)" }} />
+                <ShortcutRoundedIcon sx={{ fontSize: 13 }} />
                 <Typography
                   variant="caption"
                   sx={{ fontSize: 11, fontWeight: 600, fontStyle: "italic" }}

@@ -751,6 +751,18 @@ export function ScribbleGame({
         if (p.round === stateRef.current.round && stateRef.current.phase === "drawing") {
           setState((s) => ({ ...s, wordHint: p.mask }));
         }
+      } else if (p.type === "word_skip") {
+        if (p.round === stateRef.current.round && stateRef.current.phase === "drawing") {
+          setState((s) => ({
+            ...s,
+            wordHint: p.wordHint,
+            wordLen: p.wordLen,
+            category: p.category,
+            lastWrong: "",
+          }));
+          clearCanvasLocal();
+          setGuessLog([]);
+        }
       } else if (p.type === "round_ack") {
         if (p.round === stateRef.current.round) {
           roundAckedRef.current = p.round;
@@ -1061,6 +1073,40 @@ export function ScribbleGame({
     await sendMsg({ type: "clear", matchId: matchIdRef.current });
   }
 
+  async function skipWord() {
+    if (!iAmDrawer || !matchIdRef.current) return;
+    const picked = pickWordEntry();
+    const word = picked.word;
+    const category = picked.category;
+    const wordLen = wordLetterCount(word);
+    const wordHint = makeWordMask(word);
+    revealedIdxRef.current = [];
+    hintsSentRef.current = 0;
+    // Keep the exact same endsAt timer; only swap word + clear canvas/guesses.
+    const next: ScribbleState = {
+      ...stateRef.current,
+      word,
+      wordHint,
+      wordLen,
+      category,
+      lastWrong: "",
+    };
+    setState(next);
+    setGuessLog([]);
+    clearCanvasLocal();
+    persist({ state: next });
+    const seq = ++syncSeqRef.current;
+    void flushSync({ matchId: matchIdRef.current, seq, op: "clear" });
+    await sendMsg({
+      type: "word_skip",
+      matchId: matchIdRef.current,
+      round: stateRef.current.round,
+      wordHint,
+      wordLen,
+      category,
+    });
+  }
+
   async function submitGuess() {
     if (!iAmGuesser || !guessText.trim()) return;
     const text = guessText.trim();
@@ -1215,12 +1261,22 @@ export function ScribbleGame({
                 />
               )}
               {iAmDrawer && state.word && (
-                <Chip
-                  size="medium"
-                  color="secondary"
-                  label={`Word: ${state.word}${state.category ? ` (${state.category})` : ""}`}
-                  sx={{ fontWeight: 800, fontSize: "0.9rem" }}
-                />
+                <>
+                  <Chip
+                    size="medium"
+                    color="secondary"
+                    label={`Word: ${state.word}${state.category ? ` (${state.category})` : ""}`}
+                    sx={{ fontWeight: 800, fontSize: "0.9rem" }}
+                  />
+                  <Button
+                    size="small"
+                    variant="outlined"
+                    onClick={() => void skipWord()}
+                    sx={{ textTransform: "none", fontWeight: 600 }}
+                  >
+                    Skip word
+                  </Button>
+                </>
               )}
               {iAmGuesser && state.wordHint && (
                 <Chip

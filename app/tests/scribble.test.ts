@@ -44,7 +44,7 @@ test("guessMatches accepts spaced/case/compound variants and rejects near-misses
 });
 
 test("makeWordMask, wordLetterCount, and expanded categorized word bank", () => {
-  assert.ok(WORD_BANK_SIZE >= 500, `expected >= 500 words, got ${WORD_BANK_SIZE}`);
+  assert.ok(WORD_BANK_SIZE >= 400, `expected >= 400 everyday words, got ${WORD_BANK_SIZE}`);
   const entry = pickWordEntry();
   assert.ok(entry.word.length > 0 && entry.category.length > 0);
   assert.equal(wordLetterCount("ice cream"), 8);

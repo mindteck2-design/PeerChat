@@ -1116,6 +1116,7 @@ export function ChatScreen({
               "result",
               "round_start",
               "hint",
+              "word_skip",
               "guess",
               "wrong",
               "correct",

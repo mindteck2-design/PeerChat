@@ -732,7 +732,7 @@ export function applyInboundToSession(
     } else if (p.type === "round_ack" || p.type === "round_query") {
       // UI owns ack/retry/resync; session store is a no-op.
       return;
-    } else if (p.type === "wrong" || p.type === "guess" || p.type === "clear" || p.type === "hint") {
+    } else if (p.type === "wrong" || p.type === "guess" || p.type === "clear" || p.type === "hint" || p.type === "word_skip") {
       // Ephemeral UI feedback; keep session phase as-is.
       return;
     } else if (p.type === "correct" || p.type === "timeout") {
@@ -2256,9 +2256,19 @@ function RockPaperScissors({
         <Select
           size="small"
           value={format}
-          onChange={(e) => setFormat(Number(e.target.value) as MatchFormat)}
+          onChange={(e) => {
+            const nextFmt = Number(e.target.value) as MatchFormat;
+            setFormat(nextFmt);
+            if (mode === "local") setState(newRpsState(nextFmt));
+          }}
           sx={{ minWidth: 110 }}
-          disabled={mpPhase === "playing" || mpPhase === "inviting"}
+          disabled={
+            mpPhase === "playing" ||
+            mpPhase === "inviting" ||
+            (mode === "local" &&
+              state.phase !== "done" &&
+              (state.rounds.length > 0 || localP1Choice !== null || localP2Choice !== null))
+          }
         >
           <MenuItem value={1}>Single round</MenuItem>
           <MenuItem value={3}>Best of 3</MenuItem>
@@ -3066,7 +3076,13 @@ function DotsAndBoxes({
             setState(newDabState(p.rows, p.cols));
           }}
           sx={{ minWidth: 140 }}
-          disabled={mpPhase === "playing" || mpPhase === "inviting"}
+          disabled={
+            mpPhase === "playing" ||
+            mpPhase === "inviting" ||
+            (mode === "local" &&
+              !state.done &&
+              (state.hEdges.some((r) => r.some(Boolean)) || state.vEdges.some((r) => r.some(Boolean))))
+          }
         >
           {PRESET_SIZES.map((p, i) => (
             <MenuItem key={i} value={i}>{p.label}</MenuItem>
