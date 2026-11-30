@@ -100,8 +100,8 @@ test("downsamplePoints keeps endpoints and drops near-duplicates", () => {
   ]);
 });
 
-test("quantizePoint rounds to hundredths", () => {
-  assert.deepEqual(quantizePoint({ x: 0.1234, y: 0.9876 }), { x: 0.12, y: 0.99 });
+test("quantizePoint rounds to 4 decimal places for sub-pixel smoothness", () => {
+  assert.deepEqual(quantizePoint({ x: 0.12346, y: 0.98764 }), { x: 0.1235, y: 0.9876 });
 });
 
 test("SCRIBBLE_ROUND_SEC is 60", () => {

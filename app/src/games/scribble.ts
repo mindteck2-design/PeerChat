@@ -148,8 +148,8 @@ export function downsamplePoints(
 
 export function quantizePoint(p: ScribblePoint): ScribblePoint {
   return {
-    x: Math.round(p.x * 100) / 100,
-    y: Math.round(p.y * 100) / 100,
+    x: Math.round(p.x * 10000) / 10000,
+    y: Math.round(p.y * 10000) / 10000,
   };
 }
 

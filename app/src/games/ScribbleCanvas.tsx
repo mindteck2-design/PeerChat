@@ -50,12 +50,22 @@ function strokeLine(
   ctx.lineCap = "round";
   ctx.lineJoin = "round";
   ctx.beginPath();
-  ctx.moveTo(points[0].x * w, points[0].y * h);
-  for (let i = 1; i < points.length; i++) {
-    ctx.lineTo(points[i].x * w, points[i].y * h);
-  }
+  const x0 = points[0].x * w;
+  const y0 = points[0].y * h;
+  ctx.moveTo(x0, y0);
   if (points.length === 1) {
-    ctx.lineTo(points[0].x * w + 0.01, points[0].y * h);
+    ctx.lineTo(x0 + 0.01, y0);
+  } else if (points.length === 2) {
+    ctx.lineTo(points[1].x * w, points[1].y * h);
+  } else {
+    // Smooth quadratic Bezier through midpoints so curves never look faceted.
+    for (let i = 1; i < points.length - 1; i++) {
+      const xc = ((points[i].x + points[i + 1].x) * 0.5) * w;
+      const yc = ((points[i].y + points[i + 1].y) * 0.5) * h;
+      ctx.quadraticCurveTo(points[i].x * w, points[i].y * h, xc, yc);
+    }
+    const last = points[points.length - 1];
+    ctx.lineTo(last.x * w, last.y * h);
   }
   ctx.stroke();
 }
