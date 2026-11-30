@@ -2,12 +2,16 @@ import { Box, Button, Stack, Typography } from "@mui/material";
 import SportsEsportsIcon from "@mui/icons-material/SportsEsportsRounded";
 import type { GameMsg } from "./games";
 
+/** Pending game invites expire after 30 minutes if not accepted. */
+export const GAME_INVITE_TTL_MS = 30 * 60 * 1000;
+
 export type GameCardStatus =
   | "incoming"
   | "waiting"
   | "accepted"
   | "declined"
   | "canceled"
+  | "expired"
   | "win"
   | "lose"
   | "draw"
@@ -51,6 +55,8 @@ export function resolveGameCardStatus(opts: {
   mine: boolean;
   myId: string;
   related: RelatedGameMove[];
+  createdAt?: string;
+  nowMs?: number;
 }): GameCardStatus {
   const mid = matchIdOf(opts.invite);
   const related = opts.related.filter(
@@ -83,6 +89,13 @@ export function resolveGameCardStatus(opts: {
       t === "timeout"
     ) {
       return "accepted";
+    }
+  }
+  if (opts.createdAt) {
+    const ts = Date.parse(opts.createdAt);
+    const now = opts.nowMs ?? Date.now();
+    if (Number.isFinite(ts) && now - ts >= GAME_INVITE_TTL_MS) {
+      return "expired";
     }
   }
   return opts.mine ? "waiting" : "incoming";
@@ -121,6 +134,10 @@ export function GameInviteCard(props: {
     case "canceled":
       statusLine = "Invite canceled";
       statusColor = "warning.main";
+      break;
+    case "expired":
+      statusLine = "Invite expired";
+      statusColor = "text.secondary";
       break;
     case "win":
       statusLine = "You won!";

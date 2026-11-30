@@ -96,9 +96,11 @@ export function ScribbleCanvas({
   const colorRef = useRef(color);
   const widthRef = useRef(width);
   const onBatchRef = useRef(onStrokeBatch);
+  const onUndoRef = useRef(onUndo);
   colorRef.current = color;
   widthRef.current = width;
   onBatchRef.current = onStrokeBatch;
+  onUndoRef.current = onUndo;
 
   const redraw = useCallback(() => {
     const canvas = canvasRef.current;
@@ -233,8 +235,8 @@ export function ScribbleCanvas({
     if (localStrokes.current.length === 0) return;
     localStrokes.current.pop();
     redraw();
-    onUndo();
-  }, [undoTick, redraw, onUndo]);
+    onUndoRef.current();
+  }, [undoTick, redraw]);
 
   useEffect(() => {
     inboundRef.current = (payload: ScribbleSyncPayload) => {

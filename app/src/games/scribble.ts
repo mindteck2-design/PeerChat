@@ -32,14 +32,19 @@ export type ScribbleMsg =
   | { type: "cancel"; matchId: string }
   | { type: "resign"; matchId: string }
   | { type: "rematch"; matchId: string }
-  /** Drawer announces a round; word stays local to drawer. */
+  /** Drawer announces a round; word stays local to drawer (only safe hint metadata is sent). */
   | {
       type: "round_start";
       matchId: string;
       round: number;
       drawerId: string;
       timerSec: number;
+      wordHint?: string;
+      wordLen?: number;
+      category?: string;
     }
+  /** Drawer reveals an extra letter mid-round (e.g. at 30s and 15s left). */
+  | { type: "hint"; matchId: string; round: number; mask: string }
   /** Guesser confirms round_start arrived (drawer stops retrying). */
   | { type: "round_ack"; matchId: string; round: number }
   /** Guesser asks drawer to re-send the current round_start. */
@@ -80,6 +85,12 @@ export type ScribbleState = {
   phase: ScribblePhase;
   /** Secret word — only set on the drawer locally. */
   word: string;
+  /** Masked hint shown to guesser (e.g. "_ _ _ _ _"). */
+  wordHint?: string;
+  /** Non-space letter count of the secret word. */
+  wordLen?: number;
+  /** Broad category hint (e.g. "Animal", "Food"). */
+  category?: string;
   /** Revealed after correct/timeout. */
   revealedWord: string;
   lastWrong: string;
@@ -94,6 +105,9 @@ export function newScribbleState(): ScribbleState {
     theirScore: 0,
     phase: "lobby",
     word: "",
+    wordHint: "",
+    wordLen: 0,
+    category: "",
     revealedWord: "",
     lastWrong: "",
     endsAt: null,
@@ -105,13 +119,42 @@ export function normalizeGuess(text: string): string {
   return text.trim().toLowerCase().replace(/\s+/g, " ");
 }
 
+/** Strip spaces and punctuation so "paint brush" / "paint-brush" matches "paintbrush". */
+export function compactGuess(text: string): string {
+  return text.toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
 export function guessMatches(word: string, guess: string): boolean {
-  return normalizeGuess(word) === normalizeGuess(guess) && normalizeGuess(word).length > 0;
+  const w = compactGuess(word);
+  if (!w.length) return false;
+  return w === compactGuess(guess);
+}
+
+/** Count non-space letters in a word/phrase. */
+export function wordLetterCount(word: string): number {
+  return word.replace(/\s+/g, "").length;
+}
+
+/** Build a masked hint string (e.g. "ice cream" -> "_ _ _   _ _ _ _ _"). */
+export function makeWordMask(word: string, revealedIndices: Iterable<number> = []): string {
+  const revealed = new Set(revealedIndices);
+  return word
+    .split("")
+    .map((ch, i) => {
+      if (ch === " ") return "  ";
+      if (ch === "-") return "-";
+      return revealed.has(i) ? ch.toUpperCase() : "_";
+    })
+    .join(" ");
 }
 
 export function isMatchOver(myScore: number, theirScore: number, round: number): boolean {
-  if (myScore >= SCRIBBLE_WIN_SCORE || theirScore >= SCRIBBLE_WIN_SCORE) return true;
-  return round >= SCRIBBLE_MAX_ROUNDS;
+  if (round >= SCRIBBLE_MAX_ROUNDS) return true;
+  // Never end early on an odd round — both players must get an equal number of draws & guesses.
+  if (round <= 0 || round % 2 !== 0) return false;
+  // On even rounds, end early only if the trailing player cannot tie in the remaining rounds.
+  const remainingEach = (SCRIBBLE_MAX_ROUNDS - round) / 2;
+  return Math.abs(myScore - theirScore) > remainingEach;
 }
 
 /** Winner from my perspective once the match is over; null = draw. */
@@ -153,51 +196,165 @@ export function quantizePoint(p: ScribblePoint): ScribblePoint {
   };
 }
 
-const WORD_BANK = [
-  "apple", "airplane", "anchor", "ant", "arrow", "astronaut",
-  "balloon", "banana", "basketball", "battery", "beach", "bear", "bed", "bee",
-  "bicycle", "bird", "boat", "book", "bottle", "bow", "box", "bridge", "broom",
-  "bucket", "butterfly", "button", "cactus", "cake", "camera", "candle", "candy",
-  "cannon", "canoe", "carrot", "cat", "chair", "cheese", "cherry", "chicken",
-  "chimney", "circle", "clock", "cloud", "coat", "coffee", "compass", "cookie",
-  "crab", "crayon", "crown", "cup", "diamond", "dinosaur", "dog", "dolphin",
-  "donut", "door", "dragon", "drum", "duck", "eagle", "ear", "earth", "egg",
-  "elephant", "envelope", "eye", "feather", "fence", "fire", "fish", "flag",
-  "flower", "flute", "football", "fork", "frog", "ghost", "giraffe", "glasses",
-  "globe", "glove", "goat", "guitar", "hammer", "hat", "heart", "helicopter",
-  "helmet", "hill", "hockey", "hook", "horse", "house", "iceberg", "igloo",
-  "island", "jacket", "jellyfish", "kangaroo", "key", "kite", "knife", "ladder",
-  "lamp", "leaf", "lemon", "lightbulb", "lion", "lipstick", "lizard", "lock",
-  "lollipop", "magnet", "mailbox", "map", "medal", "microphone", "mirror",
-  "monkey", "moon", "mountain", "mouse", "mushroom", "nail", "needle", "nest",
-  "nose", "octopus", "onion", "orange", "owl", "paintbrush", "panda", "pants",
-  "paperclip", "parrot", "peach", "peacock", "pear", "pencil", "penguin",
-  "piano", "pig", "pillow", "pineapple", "pizza", "planet", "plant", "plate",
-  "pocket", "pool", "pretzel", "pumpkin", "pyramid", "rabbit", "rainbow",
-  "refrigerator", "rhinoceros", "ring", "robot", "rocket", "ruler", "sailboat",
-  "sandwich", "satellite", "saxophone", "scissors", "scooter", "scorpion",
-  "screwdriver", "seahorse", "seal", "shark", "sheep", "shoe", "shovel",
-  "skateboard", "skeleton", "skull", "snail", "snake", "snowflake", "snowman",
-  "soap", "sock", "spider", "spoon", "squirrel", "stairs", "star", "stethoscope",
-  "strawberry", "submarine", "sun", "sunglasses", "sweater", "swing", "sword",
-  "syringe", "table", "taco", "teapot", "telephone", "telescope", "tennis",
-  "tent", "tiger", "toast", "toothbrush", "tornado", "tractor", "train", "tree",
-  "triangle", "trombone", "truck", "trumpet", "turtle", "umbrella", "unicorn",
-  "vacuum", "vase", "violin", "volcano", "waffle", "wagon", "watch", "watermelon",
-  "whale", "wheel", "whistle", "window", "wolf", "zebra", "zipper",
-];
+export type ScribbleWordEntry = { word: string; category: string };
 
-let lastWord = "";
+const CATEGORY_WORDS: Record<string, string[]> = {
+  Animal: [
+    "ant", "bat", "bear", "bee", "bird", "butterfly", "camel", "cat", "caterpillar",
+    "cheetah", "chicken", "chimpanzee", "clam", "cobra", "cockroach", "cow", "crab",
+    "crocodile", "crow", "deer", "dinosaur", "dog", "dolphin", "donkey", "dragonfly",
+    "duck", "eagle", "eel", "elephant", "elk", "falcon", "firefly", "fish", "flamingo",
+    "fox", "frog", "gazelle", "giraffe", "goat", "goldfish", "goose", "gorilla",
+    "grasshopper", "hamster", "hedgehog", "hippo", "horse", "hummingbird", "hyena",
+    "iguana", "jellyfish", "kangaroo", "koala", "ladybug", "lamb", "leopard", "lion",
+    "lizard", "llama", "lobster", "monkey", "moose", "mosquito", "moth", "mouse",
+    "octopus", "ostrich", "otter", "owl", "panda", "panther", "parrot", "peacock",
+    "pelican", "penguin", "pig", "pigeon", "platypus", "polar bear", "porcupine",
+    "pufferfish", "puppy", "rabbit", "raccoon", "ram", "rat", "raven", "reindeer",
+    "rhinoceros", "rooster", "scorpion", "seagull", "seahorse", "seal", "shark",
+    "sheep", "shrimp", "skunk", "sloth", "snail", "snake", "spider", "squid",
+    "squirrel", "starfish", "stork", "swan", "tiger", "toad", "toucan", "turkey",
+    "turtle", "walrus", "wasp", "whale", "wolf", "woodpecker", "worm", "zebra",
+  ],
+  Food: [
+    "apple", "avocado", "bacon", "bagel", "banana", "bread", "broccoli", "brownie",
+    "burger", "burrito", "butter", "cabbage", "cake", "candy", "carrot", "cereal",
+    "cheese", "cherry", "chili", "chocolate", "cinnamon roll", "coconut", "coffee",
+    "cookie", "corn", "croissant", "cupcake", "curry", "donut", "dumpling", "egg",
+    "eggplant", "french fries", "fried egg", "garlic", "gingerbread", "grapes",
+    "green tea", "grilled cheese", "hamburger", "honey", "hot dog", "ice cream",
+    "jam", "jelly", "ketchup", "kiwi", "lemon", "lemonade", "lettuce", "lime",
+    "lollipop", "macaroni", "mango", "marshmallow", "meatball", "melon", "milk",
+    "milkshake", "muffin", "mushroom", "nachos", "noodles", "oatmeal", "olive",
+    "omelette", "onion", "orange", "pancake", "papaya", "pasta", "peach", "peanut",
+    "pear", "peas", "pepper", "pickle", "pie", "pineapple", "pizza", "plum",
+    "popcorn", "popsicle", "potato", "pretzel", "pudding", "pumpkin", "radish",
+    "ramen", "raspberry", "rice", "salad", "salsa", "sandwich", "sausage", "smoothie",
+    "soda", "soup", "spaghetti", "steak", "strawberry", "sushi", "taco", "tea",
+    "toast", "tomato", "waffle", "watermelon", "yogurt",
+  ],
+  Object: [
+    "alarm clock", "anchor", "anvil", "arrow", "axe", "backpack", "balloon", "bandage",
+    "barrel", "basket", "battery", "bed", "bell", "bench", "binoculars", "blanket",
+    "blender", "book", "bookshelf", "bottle", "bow", "bowl", "box", "brick", "briefcase",
+    "broom", "brush", "bucket", "bulb", "button", "cage", "calculator", "calendar",
+    "camera", "candle", "cane", "cannon", "card", "carpet", "cart", "chair", "chalk",
+    "chandelier", "chess", "chest", "clock", "comb", "compass", "computer", "couch",
+    "cradle", "crayon", "crown", "cup", "curtain", "cushion", "desk", "diamond", "dice",
+    "door", "doormat", "drawer", "drill", "dumbbell", "easel", "envelope", "eraser",
+    "fan", "faucet", "feather", "fence", "fireplace", "flag", "flashlight", "fork",
+    "frame", "frying pan", "funnel", "gift", "glasses", "globe", "glue", "hammer",
+    "hammock", "hanger", "headphones", "hook", "hourglass", "iron", "jar", "kettle",
+    "key", "keyboard", "kite", "knife", "ladder", "lamp", "lantern", "laptop", "latch",
+    "lightbulb", "lighter", "lipstick", "lock", "luggage", "magnet", "magnifying glass",
+    "mailbox", "map", "match", "mattress", "medal", "megaphone", "microscope", "mirror",
+    "mop", "mug", "nail", "needle", "net", "newspaper", "notebook", "oar", "padlock",
+    "paintbrush", "painting", "paper", "paperclip", "parachute", "pen", "pencil",
+    "perfume", "phone", "pillow", "pin", "pipe", "pitcher", "plate", "plug", "plunger",
+    "pocket", "pot", "present", "printer", "prism", "purse", "quilt", "radio", "rake",
+    "razor", "refrigerator", "remote", "ribbon", "ring", "rope", "rug", "ruler",
+    "safe", "saw", "scale", "scissors", "screw", "screwdriver", "scroll", "shampoo",
+    "shelf", "shield", "shovel", "shower", "sink", "soap", "sofa", "spatula", "speaker",
+    "sponge", "spoon", "spring", "stamp", "stapler", "statue", "stethoscope", "stool",
+    "stove", "straw", "suitcase", "sunglasses", "sword", "syringe", "table", "tape",
+    "teapot", "telephone", "telescope", "television", "thermometer", "thread", "ticket",
+    "toaster", "toilet", "tongs", "toolbox", "toothbrush", "toothpaste", "torch",
+    "towel", "trash can", "tray", "trophy", "umbrella", "vacuum", "vase", "wallet",
+    "washing machine", "watch", "watering can", "wheel", "whistle", "window", "wire",
+    "wrench", "zipper",
+  ],
+  Nature: [
+    "acorn", "avalanche", "bamboo", "bark", "beach", "blossom", "branch", "bush",
+    "cactus", "canyon", "cave", "cliff", "cloud", "clover", "comet", "coral", "crater",
+    "creek", "daisy", "desert", "dew", "dune", "earth", "eclipse", "fern", "field",
+    "fire", "flower", "fog", "forest", "fountain", "frost", "galaxy", "garden",
+    "geyser", "glacier", "grass", "hail", "hill", "hurricane", "iceberg", "icicle",
+    "island", "ivy", "jungle", "lake", "lava", "leaf", "lightning", "lily", "lotus",
+    "meadow", "meteor", "mist", "moon", "moss", "mountain", "mud", "nest", "oasis",
+    "ocean", "palm tree", "pebble", "petal", "pinecone", "planet", "plant", "pond",
+    "puddle", "rain", "rainbow", "raindrop", "reef", "river", "rock", "root", "rose",
+    "sand", "sea", "seed", "shell", "sky", "smoke", "snow", "snowflake", "soil",
+    "spring", "sprout", "star", "stem", "stone", "storm", "stream", "sun", "sunflower",
+    "sunrise", "sunset", "swamp", "thorn", "thunder", "tide", "tornado", "tree",
+    "tulip", "twig", "valley", "vine", "volcano", "waterfall", "wave", "web", "weed",
+    "wind", "wood",
+  ],
+  Vehicle: [
+    "airplane", "ambulance", "bicycle", "blimp", "boat", "bulldozer", "bus", "cable car",
+    "canoe", "car", "caravan", "carriage", "cart", "crane", "cruise ship", "dump truck",
+    "ferry", "fire truck", "forklift", "gondola", "helicopter", "hot air balloon",
+    "hovercraft", "jeep", "jet", "jet ski", "kayak", "limousine", "locomotive",
+    "minivan", "monorail", "moped", "motorcycle", "pickup truck", "police car",
+    "race car", "raft", "rickshaw", "rocket", "rowboat", "sailboat", "satellite",
+    "school bus", "scooter", "ship", "skateboard", "sled", "sleigh", "snowmobile",
+    "spaceship", "speedboat", "submarine", "subway", "tank", "taxi", "tractor",
+    "trailer", "train", "tram", "tricycle", "trolley", "truck", "tugboat", "unicycle",
+    "van", "wagon", "wheelbarrow", "yacht",
+  ],
+  Place: [
+    "airport", "aquarium", "bakery", "bank", "barn", "bridge", "cabin", "cafe",
+    "campground", "castle", "cathedral", "chimney", "church", "cinema", "circus",
+    "city", "classroom", "clinic", "factory", "farm", "fortress", "garage", "greenhouse",
+    "gym", "harbor", "hospital", "hotel", "house", "igloo", "library", "lighthouse",
+    "mall", "market", "maze", "mill", "mosque", "museum", "office", "palace", "park",
+    "pier", "playground", "pool", "prison", "pyramid", "restaurant", "school",
+    "skyscraper", "stadium", "stairs", "station", "store", "temple", "tent", "theater",
+    "tower", "tunnel", "village", "warehouse", "windmill", "zoo",
+  ],
+  Sport: [
+    "archery", "badminton", "baseball", "basketball", "bowling", "boxing", "chess",
+    "cricket", "cycling", "darts", "diving", "fencing", "fishing", "football", "golf",
+    "gymnastics", "hockey", "ice skating", "judo", "karate", "kayaking", "ping pong",
+    "polo", "rowing", "rugby", "running", "sailing", "skateboarding", "skiing",
+    "snowboarding", "soccer", "surfing", "swimming", "tennis", "volleyball", "wrestling",
+    "yoga",
+  ],
+  Music: [
+    "accordion", "banjo", "bell", "bongo", "cello", "clarinet", "cymbal", "drum",
+    "flute", "gong", "guitar", "harmonica", "harp", "horn", "maracas", "microphone",
+    "organ", "piano", "saxophone", "sitar", "tambourine", "triangle", "trombone",
+    "trumpet", "tuba", "ukulele", "violin", "xylophone",
+  ],
+  Clothing: [
+    "apron", "beanie", "belt", "bikini", "blazer", "boot", "bow tie", "cap", "cape",
+    "coat", "dress", "earring", "flip flop", "glove", "hat", "helmet", "hoodie",
+    "jacket", "jeans", "jersey", "kimono", "mitten", "necklace", "overalls", "pajamas",
+    "pants", "pocket", "poncho", "raincoat", "robe", "sandal", "scarf", "shirt", "shoe",
+    "shorts", "skirt", "slipper", "sneaker", "sock", "suit", "sweater", "swimsuit",
+    "tie", "tuxedo", "uniform", "vest",
+  ],
+  Character: [
+    "alien", "angel", "astronaut", "baby", "baker", "chef", "clown", "cowboy",
+    "detective", "doctor", "dragon", "elf", "fairy", "farmer", "firefighter", "genie",
+    "ghost", "giant", "goblin", "king", "knight", "magician", "mermaid", "monster",
+    "mummy", "ninja", "nurse", "pilot", "pirate", "police", "princess", "queen",
+    "robot", "santa", "scarecrow", "skeleton", "skull", "snowman", "soldier",
+    "superhero", "teacher", "unicorn", "vampire", "viking", "witch", "wizard", "zombie",
+  ],
+};
+
+const WORD_BANK: ScribbleWordEntry[] = Object.entries(CATEGORY_WORDS).flatMap(
+  ([category, words]) => words.map((word) => ({ word, category }))
+);
+
+export const WORD_BANK_SIZE = WORD_BANK.length;
+
+const recentWords: string[] = [];
+const RECENT_WINDOW = 30;
+
+export function pickWordEntry(): ScribbleWordEntry {
+  if (WORD_BANK.length === 0) return { word: "cat", category: "Animal" };
+  let pick = WORD_BANK[Math.floor(Math.random() * WORD_BANK.length)]!;
+  for (let tries = 0; tries < 8 && recentWords.includes(pick.word); tries++) {
+    pick = WORD_BANK[Math.floor(Math.random() * WORD_BANK.length)]!;
+  }
+  recentWords.push(pick.word);
+  if (recentWords.length > RECENT_WINDOW) recentWords.shift();
+  return pick;
+}
 
 export function pickWord(): string {
-  if (WORD_BANK.length === 0) return "cat";
-  let word = WORD_BANK[Math.floor(Math.random() * WORD_BANK.length)];
-  // Avoid immediate repeat.
-  if (word === lastWord && WORD_BANK.length > 1) {
-    word = WORD_BANK[Math.floor(Math.random() * WORD_BANK.length)];
-  }
-  lastWord = word;
-  return word;
+  return pickWordEntry().word;
 }
 
 export const SCRIBBLE_COLORS = [

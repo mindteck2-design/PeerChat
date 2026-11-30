@@ -106,6 +106,7 @@ import {
   isPermissionGranted,
   onAction,
   requestPermission,
+  sendNotification,
 } from "@tauri-apps/plugin-notification";
 import {
   peerApi,
@@ -183,6 +184,7 @@ import { canBroadcastRole } from "../features/profile/roles";
 const GamesHub = lazy(() =>
   import("../games/games").then((m) => ({ default: m.GamesHub }))
 );
+import { hasMatchSession } from "../games/gameSession";
 import {
   applyInboundToSession,
   clearPendingMatch,
@@ -629,6 +631,9 @@ export function ChatScreen({
   const appliedGameMsgIdsRef = useRef<Set<string>>(new Set());
   /** Ignore historical finished-match rows from before this session on first inbox tick. */
   const gameSessionStartedAtRef = useRef<string>(new Date().toISOString());
+  /** Track matchIds we already auto-replied resign to (ghost rematch / round_start). */
+  const ghostResignSentRef = useRef<Set<string>>(new Set());
+  const sendGameMsgRef = useRef<((peerId: string, msg: GameMsg) => Promise<void>) | null>(null);
   const [pendingGameInvite, setPendingGameInvite] = useState<PendingGameInvite | null>(null);
   const [gameInviteBusy, setGameInviteBusy] = useState(false);
   const [pendingCalendarFocus, setPendingCalendarFocus] =
@@ -1065,7 +1070,8 @@ export function ChatScreen({
 
         // Fresh inbound only. Skip while focused, tray-hidden, or in startup quiet
         // (OS toast owns tray alerts; catch-up must not stack chimes).
-        if (isFresh) {
+        // Game messages handle invite-only sound/toast after decrypt so moves/retries never chime.
+        if (isFresh && kind !== "game_move") {
           try {
             const winFocused = await getCurrentWindow()
               .isFocused()
@@ -1109,6 +1115,7 @@ export function ChatScreen({
               "rematch",
               "result",
               "round_start",
+              "hint",
               "guess",
               "wrong",
               "correct",
@@ -1152,6 +1159,13 @@ export function ChatScreen({
             );
             const newestMatchId = matchIdOf(parsed[parsed.length - 1]!.msg);
             const sessionStart = gameSessionStartedAtRef.current;
+            const GAME_LABELS: Record<GameMsg["game"], string> = {
+              ttt: "Tic-Tac-Toe",
+              rps: "Rock Paper Scissors",
+              dab: "Dots and Boxes",
+              scribble: "Scribble",
+            };
+            let inviteNotify: { game: GameMsg["game"]; peerName: string } | null = null;
             // UI handles only the currently active game; anything else falls back to session store.
             for (const { id, msg, sortAt } of parsed) {
               appliedGameMsgIdsRef.current.add(id);
@@ -1165,9 +1179,55 @@ export function ChatScreen({
               ) {
                 continue;
               }
+              const msgType = (msg.payload as { type?: string })?.type;
+              if (isFresh && msgType === "invite") {
+                inviteNotify = { game: msg.game, peerName: peer.display_name };
+              }
               const handled = gameDispatchRef.current?.(fromId, msg);
               if (handled !== true) {
+                // If peer clicked Rematch or retried round_start after we already left,
+                // reply resign once so they exit immediately instead of retrying for 60s.
+                if (
+                  (msgType === "rematch" || msgType === "round_start") &&
+                  rowMatchId &&
+                  !hasMatchSession(msg.game, rowMatchId)
+                ) {
+                  if (!ghostResignSentRef.current.has(rowMatchId)) {
+                    ghostResignSentRef.current.add(rowMatchId);
+                    void sendGameMsgRef.current?.(fromId, {
+                      game: msg.game,
+                      payload: { type: "resign", matchId: rowMatchId },
+                    });
+                  }
+                  continue;
+                }
                 applyInboundToSession(fromId, msg, peerList, profile.id);
+              }
+            }
+
+            // Notify + chime ONLY on fresh game invites (never on moves/retries/acks).
+            if (inviteNotify) {
+              const title = "Game invite";
+              const body = `${inviteNotify.peerName} invited you to ${GAME_LABELS[inviteNotify.game]}`;
+              setStatus(body);
+              try {
+                const isMuted = convsRef.current.find((c) => c.id === cid)?.muted;
+                if (!isMuted) {
+                  const soundPref = await peerApi
+                    .getAppSetting("notification_sound")
+                    .catch(() => "chime");
+                  playNotificationSoundFromPref(soundPref);
+                }
+              } catch {
+                /* ignore sound errors */
+              }
+              try {
+                const granted = await isPermissionGranted();
+                if (granted) {
+                  sendNotification({ title, body });
+                }
+              } catch {
+                /* ignore OS toast errors */
               }
             }
           } catch {
@@ -3181,6 +3241,7 @@ export function ChatScreen({
       [peerId]
     );
   }
+  sendGameMsgRef.current = sendGameMsg;
 
   /** Chat card for a shared calendar item (same DM encrypt path as game invites). */
   async function sendCalendarShareMsg(

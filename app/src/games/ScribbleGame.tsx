@@ -34,9 +34,11 @@ import {
   SCRIBBLE_WIN_SCORE,
   guessMatches,
   isMatchOver,
+  makeWordMask,
   matchWinnerId,
   newScribbleState,
-  pickWord,
+  pickWordEntry,
+  wordLetterCount,
   type ScribbleMsg,
   type ScribbleState,
   type ScribbleSyncPayload,
@@ -67,7 +69,7 @@ async function leaveScribbleMatch(opts: {
           matchId: opts.matchId,
         },
       });
-    } else if (peerId && opts.mpPhase === "playing") {
+    } else if (peerId && (opts.mpPhase === "playing" || opts.mpPhase === "done")) {
       await opts.sendGameMsg(peerId, {
         game: "scribble",
         payload: { type: "resign", matchId: opts.matchId },
@@ -178,16 +180,18 @@ export function ScribbleGame({
   } | null>(null);
   const [color, setColor] = useState<string>(SCRIBBLE_COLORS[0]);
   const [penWidth, setPenWidth] = useState<number>(SCRIBBLE_WIDTHS[1]);
+  const [eraserOn, setEraserOn] = useState(false);
   const [clearTick, setClearTick] = useState(0);
   const [undoTick, setUndoTick] = useState(0);
   const [guessText, setGuessText] = useState("");
   const [secondsLeft, setSecondsLeft] = useState<number | null>(null);
-  const [syncSeq, setSyncSeq] = useState(0);
+  const syncSeqRef = useRef(0);
   const [guessLog, setGuessLog] = useState<
     { id: string; fromId: string; text: string; ok: boolean; at: number }[]
   >([]);
   const [waitingNextRound, setWaitingNextRound] = useState(false);
   const [resultDismissed, setResultDismissed] = useState(false);
+  const [peerLeft, setPeerLeft] = useState(false);
   const guessInputRef = useRef<HTMLInputElement | null>(null);
   const scribbleOver = mpPhase === "done" || state.phase === "match_over";
   useEffect(() => {
@@ -206,6 +210,8 @@ export function ScribbleGame({
   const roundTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const startingRound = useRef(false);
   const timeoutSent = useRef(false);
+  const revealedIdxRef = useRef<number[]>([]);
+  const hintsSentRef = useRef(0);
   const roundAckedRef = useRef<number | null>(null);
   const roundRetryTimer = useRef<ReturnType<typeof setInterval> | null>(null);
   const lastRoundStartRef = useRef<Extract<ScribbleMsg, { type: "round_start" }> | null>(
@@ -254,14 +260,14 @@ export function ScribbleGame({
         matchId: nextMatch,
         iAmInviter: patch.iAmInviter ?? iAmInviter,
         state: nextState,
-        seq: syncSeq,
+        seq: syncSeqRef.current,
         inboundInvite: inv
           ? { fromId: inv.from.user_id, matchId: inv.matchId }
           : null,
         mpError: nextErr,
       });
     },
-    [iAmInviter, inboundInvite, mpError, syncSeq]
+    [iAmInviter, inboundInvite, mpError]
   );
 
   useEffect(() => subscribeGameSessions(() => {}), []);
@@ -279,7 +285,7 @@ export function ScribbleGame({
     setIAmInviter(s.iAmInviter);
     setState(s.state);
     setMpError(s.mpError);
-    setSyncSeq(s.seq);
+    syncSeqRef.current = s.seq;
     if (s.inboundInvite) {
       const from = peers.find((p) => p.user_id === s.inboundInvite!.fromId);
       if (from) setInboundInvite({ from, matchId: s.inboundInvite.matchId });
@@ -336,20 +342,30 @@ export function ScribbleGame({
       if (startingRound.current) return;
       startingRound.current = true;
       try {
-        const word = drawerId === myId ? pickWord() : "";
+        const picked = drawerId === myId ? pickWordEntry() : null;
+        const word = picked ? picked.word : "";
+        const category = picked ? picked.category : "";
+        const wordLen = picked ? wordLetterCount(word) : 0;
+        const wordHint = picked ? makeWordMask(word) : "";
         const endsAt = Date.now() + SCRIBBLE_ROUND_SEC * 1000;
         const next: ScribbleState = {
           ...stateRef.current,
           round,
           drawerId,
           word,
+          wordHint,
+          wordLen,
+          category,
           revealedWord: "",
           lastWrong: "",
           phase: "drawing",
           endsAt,
         };
         timeoutSent.current = false;
+        revealedIdxRef.current = [];
+        hintsSentRef.current = 0;
         setWaitingNextRound(false);
+        setEraserOn(false);
         setGuessLog([]);
         setState(next);
         // Drawer clears locally; guesser clears on inbound round_start (synced).
@@ -365,6 +381,9 @@ export function ScribbleGame({
             round,
             drawerId,
             timerSec: SCRIBBLE_ROUND_SEC,
+            wordHint,
+            wordLen,
+            category,
           };
           lastRoundStartRef.current = startMsg;
           roundAckedRef.current = null;
@@ -506,6 +525,34 @@ export function ScribbleGame({
     const tick = () => {
       const left = Math.max(0, Math.ceil((state.endsAt! - Date.now()) / 1000));
       setSecondsLeft(left);
+      // Timed non-direct letter hints from drawer at 30s and 15s left (max ~35% of letters).
+      if (state.drawerId === myId && stateRef.current.phase === "drawing" && stateRef.current.word) {
+        const word = stateRef.current.word;
+        const maxReveal = Math.max(1, Math.floor(wordLetterCount(word) * 0.35));
+        const targetHints = left <= 15 ? 2 : left <= 30 ? 1 : 0;
+        if (targetHints > hintsSentRef.current && revealedIdxRef.current.length < maxReveal) {
+          const candidates: number[] = [];
+          for (let i = 0; i < word.length; i++) {
+            const ch = word[i]!;
+            if (ch !== " " && ch !== "-" && !revealedIdxRef.current.includes(i)) {
+              candidates.push(i);
+            }
+          }
+          if (candidates.length) {
+            const pick = candidates[Math.floor(Math.random() * candidates.length)]!;
+            revealedIdxRef.current = [...revealedIdxRef.current, pick];
+            hintsSentRef.current = targetHints;
+            const mask = makeWordMask(word, revealedIdxRef.current);
+            setState((s) => ({ ...s, wordHint: mask }));
+            void sendMsg({
+              type: "hint",
+              matchId: matchIdRef.current,
+              round: stateRef.current.round,
+              mask,
+            });
+          }
+        }
+      }
       if (
         left <= 0 &&
         state.drawerId === myId &&
@@ -674,6 +721,9 @@ export function ScribbleGame({
           round: p.round,
           drawerId: p.drawerId,
           word: "",
+          wordHint: p.wordHint || "",
+          wordLen: p.wordLen || 0,
+          category: p.category || "",
           revealedWord: "",
           lastWrong: "",
           phase: "drawing",
@@ -681,6 +731,7 @@ export function ScribbleGame({
         };
         timeoutSent.current = false;
         setWaitingNextRound(false);
+        setEraserOn(false);
         setGuessLog([]);
         setState(next);
         setMpPhase("playing");
@@ -695,6 +746,10 @@ export function ScribbleGame({
             matchId: matchIdRef.current || p.matchId,
             round: p.round,
           });
+        }
+      } else if (p.type === "hint") {
+        if (p.round === stateRef.current.round && stateRef.current.phase === "drawing") {
+          setState((s) => ({ ...s, wordHint: p.mask }));
         }
       } else if (p.type === "round_ack") {
         if (p.round === stateRef.current.round) {
@@ -792,25 +847,32 @@ export function ScribbleGame({
         });
         onHistory?.();
       } else if (p.type === "resign") {
+        const wasPlaying = mpPhaseRef.current === "playing";
+        stopRoundRetry();
+        setPeerLeft(true);
+        setWaitingNextRound(false);
         setMpPhase("done");
         setMpError(`${fromPeer.display_name} left the game.`);
         setState((s) => ({ ...s, phase: "match_over", endsAt: null }));
-        pushGameHistory({
-          game: "scribble",
-          matchId: p.matchId || matchIdRef.current,
-          opponentId: fromId,
-          opponentName: fromPeer.display_name,
-          outcome: "win",
-          detail: "Opponent left",
-        });
-        onHistory?.();
-        void sendMsg({
-          type: "result",
-          matchId: p.matchId || matchIdRef.current,
-          winnerId: myId,
-        });
+        if (wasPlaying) {
+          pushGameHistory({
+            game: "scribble",
+            matchId: p.matchId || matchIdRef.current,
+            opponentId: fromId,
+            opponentName: fromPeer.display_name,
+            outcome: "win",
+            detail: "Opponent left",
+          });
+          onHistory?.();
+          void sendMsg({
+            type: "result",
+            matchId: p.matchId || matchIdRef.current,
+            winnerId: myId,
+          });
+        }
         persist({ mpPhase: "done", mpError: `${fromPeer.display_name} left the game.` });
       } else if (p.type === "rematch") {
+        setPeerLeft(false);
         const fresh = newScribbleState();
         setState(fresh);
         setMpPhase("playing");
@@ -861,6 +923,7 @@ export function ScribbleGame({
     setState(fresh);
     setInboundInvite(null);
     setMpError("");
+    setPeerLeft(false);
     persist({
       mpPhase: "inviting",
       matchId: mid,
@@ -885,6 +948,7 @@ export function ScribbleGame({
     setIAmInviter(false);
     setMpPhase("playing");
     setInboundInvite(null);
+    setPeerLeft(false);
     // Keep a round_start that may have landed before accept finished.
     if (
       sameMatch &&
@@ -969,8 +1033,7 @@ export function ScribbleGame({
   const onStrokeBatch = useCallback(
     (batch: ScribbleStrokeBatch) => {
       if (!iAmDrawer || !matchIdRef.current) return;
-      const seq = syncSeq + 1;
-      setSyncSeq(seq);
+      const seq = ++syncSeqRef.current;
       void flushSync({
         matchId: matchIdRef.current,
         seq,
@@ -981,21 +1044,19 @@ export function ScribbleGame({
         start: batch.start,
       });
     },
-    [iAmDrawer, flushSync, syncSeq]
+    [iAmDrawer, flushSync]
   );
 
   const onUndoLocal = useCallback(() => {
     if (!iAmDrawer || !matchIdRef.current) return;
-    const seq = syncSeq + 1;
-    setSyncSeq(seq);
+    const seq = ++syncSeqRef.current;
     void flushSync({ matchId: matchIdRef.current, seq, op: "undo" });
-  }, [iAmDrawer, flushSync, syncSeq]);
+  }, [iAmDrawer, flushSync]);
 
   async function clearBoard() {
     if (!iAmDrawer || !matchIdRef.current) return;
     clearCanvasLocal();
-    const seq = syncSeq + 1;
-    setSyncSeq(seq);
+    const seq = ++syncSeqRef.current;
     void flushSync({ matchId: matchIdRef.current, seq, op: "clear" });
     await sendMsg({ type: "clear", matchId: matchIdRef.current });
   }
@@ -1157,9 +1218,21 @@ export function ScribbleGame({
                 <Chip
                   size="medium"
                   color="secondary"
-                  label={`Word: ${state.word}`}
+                  label={`Word: ${state.word}${state.category ? ` (${state.category})` : ""}`}
                   sx={{ fontWeight: 800, fontSize: "0.9rem" }}
                 />
+              )}
+              {iAmGuesser && state.wordHint && (
+                <Chip
+                  size="medium"
+                  color="primary"
+                  variant="outlined"
+                  label={`${state.wordHint}${state.wordLen ? `  (${state.wordLen} letters)` : ""}`}
+                  sx={{ fontWeight: 800, fontFamily: "monospace", letterSpacing: 1 }}
+                />
+              )}
+              {iAmGuesser && state.category && (
+                <Chip size="small" variant="outlined" label={`Hint: ${state.category}`} />
               )}
               {state.revealedWord && (
                 <Chip size="small" label={`It was: ${state.revealedWord}`} />
@@ -1175,8 +1248,8 @@ export function ScribbleGame({
             <Box sx={{ flex: 1, minHeight: 240 }}>
               <ScribbleCanvas
                 canDraw={iAmDrawer}
-                color={color}
-                width={penWidth}
+                color={eraserOn ? "#FAFAFA" : color}
+                width={eraserOn ? Math.max(penWidth * 3, 16) : penWidth}
                 clearTick={clearTick}
                 undoTick={undoTick}
                 onStrokeBatch={onStrokeBatch}
@@ -1191,19 +1264,29 @@ export function ScribbleGame({
                 {SCRIBBLE_COLORS.map((c) => (
                   <Box
                     key={c}
-                    onClick={() => setColor(c)}
+                    onClick={() => {
+                      setEraserOn(false);
+                      setColor(c);
+                    }}
                     sx={{
                       width: 22,
                       height: 22,
                       borderRadius: "50%",
                       bgcolor: c,
-                      border: color === c ? "2px solid" : "1px solid",
-                      borderColor: color === c ? "primary.main" : "divider",
+                      border: !eraserOn && color === c ? "2px solid" : "1px solid",
+                      borderColor: !eraserOn && color === c ? "primary.main" : "divider",
                       cursor: "pointer",
                       boxShadow: c === "#FFFFFF" ? "inset 0 0 0 1px #ccc" : undefined,
                     }}
                   />
                 ))}
+                <Chip
+                  size="small"
+                  label="Eraser"
+                  color={eraserOn ? "primary" : "default"}
+                  variant={eraserOn ? "filled" : "outlined"}
+                  onClick={() => setEraserOn((v) => !v)}
+                />
                 {SCRIBBLE_WIDTHS.map((w) => (
                   <Chip
                     key={w}
@@ -1228,9 +1311,11 @@ export function ScribbleGame({
 
             {mpPhase === "done" && (
               <Stack direction="row" spacing={1}>
-                <Button variant="contained" onClick={() => void rematch()}>
-                  Rematch
-                </Button>
+                {!peerLeft && (
+                  <Button variant="contained" onClick={() => void rematch()}>
+                    Rematch
+                  </Button>
+                )}
                 <Button onClick={() => void handleBack()}>Leave</Button>
               </Stack>
             )}
@@ -1371,10 +1456,14 @@ export function ScribbleGame({
         detail={mpError || `After ${state.round || 1} round${state.round === 1 ? "" : "s"}`}
         rematchLabel="Rematch"
         onClose={() => setResultDismissed(true)}
-        onRematch={() => {
-          setResultDismissed(false);
-          void rematch();
-        }}
+        onRematch={
+          peerLeft
+            ? undefined
+            : () => {
+                setResultDismissed(false);
+                void rematch();
+              }
+        }
         onLeave={() => void handleBack()}
       />
     </Box>

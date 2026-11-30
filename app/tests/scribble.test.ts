@@ -8,14 +8,18 @@ import {
   SCRIBBLE_MAX_ROUNDS,
   SCRIBBLE_ROUND_SEC,
   SCRIBBLE_WIN_SCORE,
+  WORD_BANK_SIZE,
   downsamplePoints,
   guessMatches,
   isMatchOver,
+  makeWordMask,
   matchWinnerId,
   newScribbleState,
   normalizeGuess,
   pickWord,
+  pickWordEntry,
   quantizePoint,
+  wordLetterCount,
   type ScribbleMsg,
   type ScribbleState,
 } from "../src/games/scribble.ts";
@@ -27,8 +31,11 @@ test("normalizeGuess trims, lowercases, and collapses spaces", () => {
   assert.equal(normalizeGuess("CAT"), "cat");
 });
 
-test("guessMatches accepts spaced/case variants and rejects near-misses", () => {
+test("guessMatches accepts spaced/case/compound variants and rejects near-misses", () => {
   assert.equal(guessMatches("Ice Cream", "ice cream"), true);
+  assert.equal(guessMatches("paintbrush", "paint brush"), true);
+  assert.equal(guessMatches("paintbrush", "paint-brush"), true);
+  assert.equal(guessMatches("ice cream", "icecream"), true);
   assert.equal(guessMatches("cat", " CAT "), true);
   assert.equal(guessMatches("cat", "cats"), false);
   assert.equal(guessMatches("cat", "dog"), false);
@@ -36,10 +43,25 @@ test("guessMatches accepts spaced/case variants and rejects near-misses", () => 
   assert.equal(guessMatches("cat", "   "), false);
 });
 
-test("isMatchOver wins on score or max rounds", () => {
+test("makeWordMask, wordLetterCount, and expanded categorized word bank", () => {
+  assert.ok(WORD_BANK_SIZE >= 500, `expected >= 500 words, got ${WORD_BANK_SIZE}`);
+  const entry = pickWordEntry();
+  assert.ok(entry.word.length > 0 && entry.category.length > 0);
+  assert.equal(wordLetterCount("ice cream"), 8);
+  assert.equal(makeWordMask("apple"), "_ _ _ _ _");
+  assert.equal(makeWordMask("apple", [1, 4]), "_ P _ _ E");
+  assert.equal(makeWordMask("ice cream", [0]), "I _ _    _ _ _ _ _");
+});
+
+test("isMatchOver enforces equal rounds and clinches only on even rounds", () => {
   assert.equal(isMatchOver(0, 0, 1), false);
-  assert.equal(isMatchOver(SCRIBBLE_WIN_SCORE, 0, 1), true);
-  assert.equal(isMatchOver(0, SCRIBBLE_WIN_SCORE, 2), true);
+  // Odd round 5 at 3-2 must NOT end early — other player deserves their 3rd guess on round 6.
+  assert.equal(isMatchOver(3, 2, 5), false);
+  assert.equal(isMatchOver(SCRIBBLE_WIN_SCORE, 0, 1), false);
+  // Even round 4 at 2-0 clinches (remaining 1 guess each; trailing player can reach at most 1).
+  assert.equal(isMatchOver(2, 0, 4), true);
+  // Even round 4 at 2-1 does NOT clinch (trailing player can still tie 2-2 on round 6).
+  assert.equal(isMatchOver(2, 1, 4), false);
   assert.equal(isMatchOver(1, 1, SCRIBBLE_MAX_ROUNDS), true);
   assert.equal(isMatchOver(1, 1, SCRIBBLE_MAX_ROUNDS - 1), false);
 });

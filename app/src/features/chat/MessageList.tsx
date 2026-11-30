@@ -19,7 +19,13 @@ import { MediaAlbum, isGridMediaName, isImageFileName, type AlbumItem } from "..
 import { CircularTransferControl } from "../files/CircularTransferControl";
 import { LinkifiedText } from "../../panels";
 import { RichCard } from "./RichCard";
-import { GameInviteCard, matchIdOf, parseGameMsg, resolveGameCardStatus } from "../../games/GameInviteCard";
+import {
+  GAME_INVITE_TTL_MS,
+  GameInviteCard,
+  matchIdOf,
+  parseGameMsg,
+  resolveGameCardStatus,
+} from "../../games/GameInviteCard";
 import type { GameMsg, PendingGameInvite } from "../../games/games";
 import {
   CalendarShareCard,
@@ -343,6 +349,7 @@ function MessageListImpl({ vm }: { vm: ChatScreenVm }) {
         mine,
         myId: profile.id,
         related,
+        createdAt: m.created_at,
       });
       const peerName =
         active?.kind === "dm"
@@ -849,6 +856,11 @@ function MessageListImpl({ vm }: { vm: ChatScreenVm }) {
                   onAccept={async () => {
                     if (!FEATURE_GAMES) {
                       setStatus("Games are not available in this build.");
+                      return;
+                    }
+                    const createdTs = Date.parse(m.created_at);
+                    if (Number.isFinite(createdTs) && Date.now() - createdTs >= GAME_INVITE_TTL_MS) {
+                      setStatus("This game invite has expired.");
                       return;
                     }
                     setGameInviteBusy(true);

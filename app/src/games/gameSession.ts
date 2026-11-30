@@ -145,6 +145,23 @@ export function setScribbleSession(s: ScribbleSession | null) {
   persistStore(store);
 }
 
+/** True if we still have a live session (not idle) for this game + matchId. */
+export function hasMatchSession(
+  game: "ttt" | "rps" | "dab" | "scribble",
+  matchId: string
+): boolean {
+  if (!matchId) return false;
+  const s =
+    game === "ttt"
+      ? store.ttt
+      : game === "rps"
+        ? store.rps
+        : game === "dab"
+          ? store.dab
+          : store.scribble;
+  return !!s && s.matchId === matchId && s.mpPhase !== "idle";
+}
+
 /**
  * Drop inviting/invited rows for a match (invite deleted or canceled).
  * Leaves in-progress / finished matches alone.
