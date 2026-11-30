@@ -463,18 +463,23 @@ export function ScribbleGame({
     [beginRound, clearCanvasLocal, finishMatch, myId, persist, stopRoundRetry]
   );
 
-  // Guesser stuck without drawerId → ask drawer to re-send round_start.
+  // Guesser stuck without drawerId → periodically ask drawer to re-send round_start.
   useEffect(() => {
     if (mpPhase !== "playing") return;
     if (state.phase === "match_over") return;
     if (state.phase === "drawing" && state.drawerId) return;
-    const t = window.setTimeout(() => {
+    let attempts = 0;
+    const t = window.setInterval(() => {
       const s = stateRef.current;
-      if (s.phase === "drawing" && s.drawerId) return;
+      if ((s.phase === "drawing" && s.drawerId) || s.phase === "match_over" || attempts >= 12) {
+        window.clearInterval(t);
+        return;
+      }
       if (!matchIdRef.current) return;
+      attempts += 1;
       void sendMsg({ type: "round_query", matchId: matchIdRef.current });
-    }, 2000);
-    return () => window.clearTimeout(t);
+    }, 2500);
+    return () => window.clearInterval(t);
   }, [mpPhase, state.phase, state.drawerId, state.round, sendMsg]);
 
   useEffect(() => {
@@ -639,9 +644,26 @@ export function ScribbleGame({
           setScribbleSession(null);
         }
       } else if (p.type === "round_start") {
+        // Ignore retried round_start for the same live round (don't wipe canvas/guesses/timer),
+        // but re-ack so the drawer stops retrying.
+        const cur = stateRef.current;
+        if (
+          cur.phase === "drawing" &&
+          cur.round === p.round &&
+          cur.drawerId === p.drawerId
+        ) {
+          if (p.drawerId !== myId) {
+            void sendMsg({
+              type: "round_ack",
+              matchId: matchIdRef.current || p.matchId,
+              round: p.round,
+            });
+          }
+          return;
+        }
         const endsAt = Date.now() + (p.timerSec || SCRIBBLE_ROUND_SEC) * 1000;
         const next: ScribbleState = {
-          ...stateRef.current,
+          ...cur,
           round: p.round,
           drawerId: p.drawerId,
           word: "",

@@ -136,6 +136,7 @@ export function GamesHub({
   pendingInvite,
   onPendingConsumed,
   replayLanMoves,
+  activeGameRef,
 }: {
   peers: Peer[];
   myId: string;
@@ -149,8 +150,18 @@ export function GamesHub({
   onPendingConsumed?: () => void;
   /** Rebuild LAN board from encrypted chat history when reopening a match */
   replayLanMoves?: GameReplayFn;
+  /** Tracks whether a specific game screen is currently open inside GamesHub */
+  activeGameRef?: React.MutableRefObject<boolean>;
 }) {
   const [active, setActive] = useState<GameId | null>(null);
+  const activeRef = useRef<GameId | null>(null);
+  activeRef.current = active;
+  useEffect(() => {
+    if (activeGameRef) activeGameRef.current = active !== null;
+    return () => {
+      if (activeGameRef) activeGameRef.current = false;
+    };
+  }, [active, activeGameRef]);
   const [history, setHistory] = useState<GameHistoryEntry[]>(() => loadGameHistory());
   const [sessionTick, setSessionTick] = useState(0);
   const childDispatch = useRef<GameDispatchFn | null>(null);
@@ -163,12 +174,17 @@ export function GamesHub({
 
   useEffect(() => subscribeGameSessions(() => setSessionTick((n) => n + 1)), []);
 
-  // Hub dispatcher: App already calls applyInboundToSession — only fan out to
-  // the mounted game UI and refresh badges. Avoid double-applying moves.
+  // Hub dispatcher: only claim the message when the matching game UI is active.
+  // Returning false lets ChatScreen fall back to applyInboundToSession so hub/other-game
+  // events aren't dropped while still preventing dual-apply on the active game.
   useEffect(() => {
     dispatchRef.current = (fromId, msg) => {
       setSessionTick((n) => n + 1);
-      childDispatch.current?.(fromId, msg);
+      if (activeRef.current === msg.game && childDispatch.current) {
+        childDispatch.current(fromId, msg);
+        return true;
+      }
+      return false;
     };
     return () => {
       dispatchRef.current = null;
@@ -1078,7 +1094,7 @@ function TicTacToe({
         let role: TttLanRole = myRole;
         let phase: MpPhase = "playing";
         let moveCount = 0;
-        for (const msg of msgs) {
+        for (const { senderId, msg } of msgs) {
           if (msg.game !== "ttt") continue;
           const p = msg.payload as TttMsg;
           if (p.type === "accept") phase = "playing";
@@ -1094,7 +1110,12 @@ function TicTacToe({
           if (p.type === "rematch") {
             board = newTttState();
             if (p.senderRole === "X" || p.senderRole === "O") {
-              role = p.senderRole === "X" ? "O" : "X";
+              role =
+                senderId === myId
+                  ? p.senderRole
+                  : p.senderRole === "X"
+                    ? "O"
+                    : "X";
             } else {
               role = role === "X" ? "O" : "X";
             }
@@ -1636,9 +1657,10 @@ function RockPaperScissors({
         let fmt = format;
         let board = newRpsState(fmt);
         let phase: MpPhase = "playing";
-        let peerCommitted = false;
-        let peerReveal: RpsChoice | null = null;
-        for (const msg of msgs) {
+        const myReveals = new Map<number, RpsChoice>();
+        const peerReveals = new Map<number, RpsChoice>();
+        const peerCommits = new Set<number>();
+        for (const { senderId, msg } of msgs) {
           if (msg.game !== "rps") continue;
           const p = msg.payload as RpsMsg;
           if (p.type === "accept") phase = "playing";
@@ -1646,23 +1668,39 @@ function RockPaperScissors({
             fmt = p.format;
             board = newRpsState(fmt);
             phase = "playing";
-            peerCommitted = false;
-            peerReveal = null;
+            myReveals.clear();
+            peerReveals.clear();
+            peerCommits.clear();
           }
-          if (p.type === "commit" && p.round >= board.rounds.length) {
-            peerCommitted = true;
+          if (p.type === "commit" && senderId !== myId) {
+            peerCommits.add(p.round);
           }
-          if (p.type === "reveal" && p.round >= board.rounds.length) {
-            peerReveal = p.choice;
+          if (p.type === "reveal") {
+            if (senderId === myId) myReveals.set(p.round, p.choice);
+            else peerReveals.set(p.round, p.choice);
+            while (
+              board.phase !== "done" &&
+              myReveals.has(board.rounds.length) &&
+              peerReveals.has(board.rounds.length)
+            ) {
+              const r = board.rounds.length;
+              board = rpsResolveRound(board, myReveals.get(r)!, peerReveals.get(r)!);
+              if (board.phase === "done") phase = "done";
+            }
           }
           if (p.type === "result" || p.type === "resign") phase = "done";
         }
         if (cancel) return;
+        const curRound = board.rounds.length;
+        const curMyChoice = myReveals.get(curRound) ?? null;
+        const curPeerReveal = peerReveals.get(curRound) ?? null;
+        const curPeerCommitted = peerCommits.has(curRound) || curPeerReveal !== null;
         setFormat(fmt);
         setState(board);
         setMpPhase(phase);
-        setTheyCommitted(peerCommitted);
-        setTheirReveal(peerReveal);
+        setMyChoice(curMyChoice);
+        setTheyCommitted(curPeerCommitted);
+        setTheirReveal(curPeerReveal);
       } catch {
         /* keep restored session */
       }
@@ -2259,7 +2297,7 @@ function DotsAndBoxes({
         let board = newDabState(state.rows, state.cols);
         let phase: MpPhase = "playing";
         let moveSeq = 0;
-        for (const msg of msgs) {
+        for (const { msg } of msgs) {
           if (msg.game !== "dab") continue;
           const p = msg.payload as DabMsg;
           if (p.type === "accept") phase = "playing";

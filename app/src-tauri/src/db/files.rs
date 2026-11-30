@@ -145,8 +145,13 @@ fn dir_disk_bytes(path: &Path) -> u64 {
 }
 
 /// On-disk size for storage summary; falls back to `size_bytes` if stat fails.
+/// For directories, prefers the recorded `size_bytes` when > 0 to avoid recursively
+/// walking large source trees (e.g. `node_modules`, `.m2`) on every Files view open.
 pub fn local_disk_bytes(path: &Path, size_bytes: i64) -> u64 {
     if path.is_dir() {
+        if size_bytes > 0 {
+            return size_bytes as u64;
+        }
         let n = dir_disk_bytes(path);
         if n > 0 {
             return n;

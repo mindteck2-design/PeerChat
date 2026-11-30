@@ -947,26 +947,57 @@ fn files_allowed_roots(app: &AppHandle, state: &AppState) -> Vec<PathBuf> {
 }
 
 #[tauri::command]
-pub fn list_files(app: AppHandle, state: State<AppState>) -> Result<Value, String> {
+pub async fn list_files(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
     let _ = app;
-    let conn = state.db.lock();
-    let mut files = db::list_files(&conn)?;
-    let mut on_disk_count = 0u64;
-    let mut bytes_on_disk = 0u64;
-    for f in &mut files {
-        stamp_local_path_presence(&conn, f);
-        if f["local_path_present"].as_bool() == Some(true) {
-            on_disk_count += 1;
-            let path = f["local_path"].as_str().unwrap_or("").trim();
-            if !path.is_empty() {
-                let size = f["size_bytes"].as_i64().unwrap_or(0);
-                bytes_on_disk = bytes_on_disk.saturating_add(db::local_disk_bytes(
-                    std::path::Path::new(path),
-                    size,
-                ));
+    // Lock DB only long enough to fetch rows — never hold the mutex across disk I/O.
+    let files = {
+        let conn = state.db.lock();
+        db::list_files(&conn)?
+    };
+
+    // Inspect local paths and compute disk usage on a blocking worker thread
+    // so the Tauri UI thread and other IPC commands stay responsive.
+    let (files, on_disk_count, bytes_on_disk, missing_ids) =
+        tauri::async_runtime::spawn_blocking(move || {
+            let mut files = files;
+            let mut on_disk_count = 0u64;
+            let mut bytes_on_disk = 0u64;
+            let mut missing_ids: Vec<String> = Vec::new();
+            for f in &mut files {
+                let fid = f["id"].as_str().unwrap_or("").to_string();
+                let path = f["local_path"].as_str().unwrap_or("").trim().to_string();
+                let p = std::path::Path::new(&path);
+                let present = !path.is_empty() && (p.is_file() || p.is_dir());
+                if !path.is_empty() && !present {
+                    if !fid.is_empty() {
+                        missing_ids.push(fid);
+                    }
+                    f["local_path"] = Value::Null;
+                    f["local_cleared"] = json!(true);
+                }
+                f["local_path_present"] = json!(present);
+                if present {
+                    on_disk_count += 1;
+                    let size = f["size_bytes"].as_i64().unwrap_or(0);
+                    bytes_on_disk =
+                        bytes_on_disk.saturating_add(db::local_disk_bytes(p, size));
+                }
             }
+            (files, on_disk_count, bytes_on_disk, missing_ids)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if !missing_ids.is_empty() {
+        let conn = state.db.lock();
+        for fid in missing_ids {
+            let _ = db::set_file_local_path(&conn, &fid, "");
         }
     }
+
     let file_count = files.len() as u64;
     Ok(json!({
         "files": files,

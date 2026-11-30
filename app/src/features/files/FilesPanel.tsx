@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Box,
   Button,
   Checkbox,
   Chip,
+  CircularProgress,
   Dialog,
   DialogActions,
   DialogContent,
@@ -29,6 +30,7 @@ import FolderOpenIcon from "@mui/icons-material/FolderOpenRounded";
 import InsertDriveFileIcon from "@mui/icons-material/InsertDriveFileRounded";
 import MoreVertIcon from "@mui/icons-material/MoreVertRounded";
 import OpenInNewIcon from "@mui/icons-material/OpenInNewRounded";
+import RefreshIcon from "@mui/icons-material/RefreshRounded";
 import SearchIcon from "@mui/icons-material/SearchRounded";
 import ShareIcon from "@mui/icons-material/ShareRounded";
 import StorageIcon from "@mui/icons-material/StorageRounded";
@@ -82,6 +84,23 @@ function presenceOf(f: LibraryFile): "on_disk" | "removed" | "not_downloaded" {
   return "not_downloaded";
 }
 
+type StorageSummary = {
+  file_count: number;
+  on_disk_count: number;
+  bytes_on_disk: number;
+};
+
+type FilesCacheEntry = {
+  profileId: string;
+  files: LibraryFile[];
+  storage: StorageSummary;
+  fetchedAt: number;
+};
+
+/** Keep last Files snapshot across menu switches so revisiting Files is instant. */
+const FILES_CACHE_TTL_MS = 30_000;
+let filesCache: FilesCacheEntry | null = null;
+
 /** Sent rows often point at original source folders (.m2, node_modules) — never delete those. */
 function canDeleteLocal(f: LibraryFile, myId: string): boolean {
   return f.local_path_present && !!myId && f.uploader_id !== myId;
@@ -108,13 +127,19 @@ export function FilesPanel(props: {
 }) {
   const theme = useTheme();
   const dark = theme.palette.mode === "dark";
-  const [files, setFiles] = useState<LibraryFile[]>([]);
-  const [storage, setStorage] = useState({
-    file_count: 0,
-    on_disk_count: 0,
-    bytes_on_disk: 0,
-  });
-  const [loading, setLoading] = useState(true);
+  const initialCache =
+    filesCache && filesCache.profileId === props.profile.id ? filesCache : null;
+  const [files, setFiles] = useState<LibraryFile[]>(() => initialCache?.files ?? []);
+  const [storage, setStorage] = useState<StorageSummary>(
+    () =>
+      initialCache?.storage ?? {
+        file_count: 0,
+        on_disk_count: 0,
+        bytes_on_disk: 0,
+      }
+  );
+  const [loading, setLoading] = useState(!initialCache);
+  const [refreshing, setRefreshing] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [sortKey, setSortKey] = useState<SortKey>("date");
@@ -129,6 +154,13 @@ export function FilesPanel(props: {
   const [busy, setBusy] = useState(false);
   const [sharePaths, setSharePaths] = useState<string[]>([]);
   const [thumbs, setThumbs] = useState<Record<string, string>>({});
+  const thumbsRef = useRef<Record<string, string>>({});
+  thumbsRef.current = thumbs;
+  const refreshGenRef = useRef(0);
+  const fileNamesRef = useRef(props.fileNames);
+  fileNamesRef.current = props.fileNames;
+  const resolveFileNameRef = useRef(props.resolveFileName);
+  resolveFileNameRef.current = props.resolveFileName;
 
   const peerName = useCallback(
     (userId: string) => {
@@ -138,57 +170,134 @@ export function FilesPanel(props: {
     [props.peers, props.profile.id]
   );
 
-  const refresh = useCallback(async () => {
-    setLoading(true);
-    try {
-      const res = await peerApi.listFiles();
-      const rows: LibraryFile[] = [];
-      for (const f of res.files) {
-        const path = (f.local_path || "").trim();
-        let name =
-          props.fileNames?.[f.id] ||
-          (path ? basenamePath(path) : "") ||
-          "";
-        if (!name && props.resolveFileName) {
-          try {
-            name = (await props.resolveFileName(f)) || "";
-          } catch {
-            /* ignore */
+  const refresh = useCallback(
+    async (opts?: { force?: boolean; background?: boolean }) => {
+      const cached =
+        filesCache && filesCache.profileId === props.profile.id ? filesCache : null;
+      if (
+        !opts?.force &&
+        cached &&
+        Date.now() - cached.fetchedAt < FILES_CACHE_TTL_MS
+      ) {
+        setFiles(cached.files);
+        setStorage(cached.storage);
+        setLoading(false);
+        return;
+      }
+
+      const gen = ++refreshGenRef.current;
+      if (opts?.background || cached) setRefreshing(true);
+      else setLoading(true);
+
+      try {
+        const res = await peerApi.listFiles();
+        if (refreshGenRef.current !== gen) return;
+
+        const knownNames = fileNamesRef.current || {};
+        const prevNames = new Map(
+          (cached?.files || []).map((r) => [r.id, r.name])
+        );
+        const unresolved: typeof res.files = [];
+        const rows: LibraryFile[] = res.files.map((f) => {
+          const path = (f.local_path || "").trim();
+          const existingName =
+            knownNames[f.id] ||
+            (path ? basenamePath(path) : "") ||
+            (prevNames.get(f.id) && prevNames.get(f.id) !== "File"
+              ? prevNames.get(f.id)!
+              : "");
+          if (!existingName && resolveFileNameRef.current) {
+            unresolved.push(f);
+          }
+          return {
+            id: f.id,
+            conversation_id: f.conversation_id || "",
+            uploader_id: f.uploader_id || "",
+            enc_filename: f.enc_filename,
+            filename_nonce: f.filename_nonce,
+            size_bytes: Number(f.size_bytes) || 0,
+            local_path: f.local_path,
+            local_path_present: !!f.local_path_present,
+            local_cleared: !!f.local_cleared,
+            created_at: f.created_at || "",
+            name: existingName || "File",
+          };
+        });
+
+        setFiles(rows);
+        setStorage(res.storage);
+        filesCache = {
+          profileId: props.profile.id,
+          files: rows,
+          storage: res.storage,
+          fetchedAt: Date.now(),
+        };
+        setSelected((prev) => {
+          const ids = new Set(rows.map((r) => r.id));
+          const next = new Set<string>();
+          for (const id of prev) if (ids.has(id)) next.add(id);
+          return next;
+        });
+        setLoading(false);
+        setRefreshing(false);
+
+        // Resolve missing encrypted filenames in bounded parallel batches without blocking first paint.
+        const resolver = resolveFileNameRef.current;
+        if (unresolved.length && resolver) {
+          const resolvedMap = new Map<string, string>();
+          const BATCH = 8;
+          for (let i = 0; i < unresolved.length; i += BATCH) {
+            if (refreshGenRef.current !== gen) return;
+            const chunk = unresolved.slice(i, i + BATCH);
+            await Promise.all(
+              chunk.map(async (f) => {
+                try {
+                  const name = (await resolver(f)) || "";
+                  if (name) resolvedMap.set(f.id, name);
+                } catch {
+                  /* ignore */
+                }
+              })
+            );
+            if (refreshGenRef.current !== gen) return;
+            if (resolvedMap.size > 0) {
+              setFiles((prev) => {
+                const updated = prev.map((r) =>
+                  resolvedMap.has(r.id) ? { ...r, name: resolvedMap.get(r.id)! } : r
+                );
+                if (filesCache && filesCache.profileId === props.profile.id) {
+                  filesCache = { ...filesCache, files: updated };
+                }
+                return updated;
+              });
+            }
           }
         }
-        if (!name) name = "File";
-        rows.push({
-          id: f.id,
-          conversation_id: f.conversation_id || "",
-          uploader_id: f.uploader_id || "",
-          enc_filename: f.enc_filename,
-          filename_nonce: f.filename_nonce,
-          size_bytes: Number(f.size_bytes) || 0,
-          local_path: f.local_path,
-          local_path_present: !!f.local_path_present,
-          local_cleared: !!f.local_cleared,
-          created_at: f.created_at || "",
-          name,
-        });
+      } catch (err: any) {
+        if (refreshGenRef.current === gen) {
+          setStatus(err?.message || String(err));
+        }
+      } finally {
+        if (refreshGenRef.current === gen) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
-      setFiles(rows);
-      setStorage(res.storage);
-      setSelected((prev) => {
-        const ids = new Set(rows.map((r) => r.id));
-        const next = new Set<string>();
-        for (const id of prev) if (ids.has(id)) next.add(id);
-        return next;
-      });
-    } catch (err: any) {
-      setStatus(err?.message || String(err));
-    } finally {
-      setLoading(false);
-    }
-  }, [props.fileNames, props.resolveFileName]);
+    },
+    [props.profile.id]
+  );
 
   useEffect(() => {
-    void refresh();
-  }, [refresh]);
+    const cached =
+      filesCache && filesCache.profileId === props.profile.id ? filesCache : null;
+    if (cached && Date.now() - cached.fetchedAt < FILES_CACHE_TTL_MS) {
+      return;
+    }
+    void refresh({ background: !!cached, force: true });
+    return () => {
+      refreshGenRef.current += 1;
+    };
+  }, [props.profile.id, refresh]);
 
   useEffect(() => {
     let cancelled = false;
@@ -197,7 +306,8 @@ export function FilesPanel(props: {
         (f) => f.local_path_present && (isImageFileName(f.name) || isVideoFileName(f.name))
       );
       for (const f of media.slice(0, 40)) {
-        if (thumbs[f.id]) continue;
+        if (cancelled) return;
+        if (thumbsRef.current[f.id]) continue;
         try {
           const t = await peerApi.ensureFileThumbnail(f.id);
           if (cancelled || !t?.data_b64) continue;
@@ -211,7 +321,7 @@ export function FilesPanel(props: {
     return () => {
       cancelled = true;
     };
-  }, [files, thumbs]);
+  }, [files]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -336,7 +446,7 @@ export function FilesPanel(props: {
         parts.push("sent originals left untouched");
       setStatus(parts.join(" · ") || "Nothing to delete on disk");
       setSelected(new Set());
-      await refresh();
+      await refresh({ force: true, background: true });
     } catch (err: any) {
       setStatus(err?.message || String(err));
     } finally {
@@ -358,7 +468,7 @@ export function FilesPanel(props: {
             : "No on-disk received files to clear"
       );
       setSelected(new Set());
-      await refresh();
+      await refresh({ force: true, background: true });
     } catch (err: any) {
       setStatus(err?.message || String(err));
     } finally {
@@ -431,6 +541,7 @@ export function FilesPanel(props: {
                   : ""}
                 {storage.file_count ? ` · ${storage.file_count} in library` : ""}
               </Typography>
+              {refreshing && <CircularProgress size={14} />}
             </Stack>
             {selected.size > 0 && (
               <Typography color="text.secondary" sx={{ fontSize: "0.8125rem", mt: 0.5 }}>
@@ -438,16 +549,30 @@ export function FilesPanel(props: {
               </Typography>
             )}
           </Box>
-          <Button
-            variant="outlined"
-            color="warning"
-            disabled={busy || receivedOnDisk.length === 0}
-            onClick={() => setClearOpen(true)}
-            startIcon={<DeleteOutlineIcon />}
-            sx={{ textTransform: "none", fontWeight: 600, alignSelf: { xs: "stretch", sm: "center" } }}
-          >
-            Clear storage
-          </Button>
+          <Stack direction="row" spacing={1} alignItems="center" sx={{ alignSelf: { xs: "stretch", sm: "center" } }}>
+            <Tooltip title="Refresh files and storage">
+              <span>
+                <IconButton
+                  size="small"
+                  disabled={loading || refreshing}
+                  onClick={() => void refresh({ force: true, background: files.length > 0 })}
+                  aria-label="Refresh files"
+                >
+                  <RefreshIcon fontSize="small" />
+                </IconButton>
+              </span>
+            </Tooltip>
+            <Button
+              variant="outlined"
+              color="warning"
+              disabled={busy || receivedOnDisk.length === 0}
+              onClick={() => setClearOpen(true)}
+              startIcon={<DeleteOutlineIcon />}
+              sx={{ textTransform: "none", fontWeight: 600, flex: { xs: 1, sm: "none" } }}
+            >
+              Clear storage
+            </Button>
+          </Stack>
         </Stack>
 
         <Stack
@@ -754,7 +879,7 @@ export function FilesPanel(props: {
                   await peerApi.openLocalFile(f.id);
                 } catch (err: any) {
                   setStatus(err?.message || String(err));
-                  await refresh();
+                  await refresh({ force: true, background: true });
                 }
               }}
             >
@@ -784,7 +909,7 @@ export function FilesPanel(props: {
                 const f = menu.file;
                 setMenu(null);
                 void Promise.resolve(props.openAttachment(f.id, f.uploader_id)).then(() =>
-                  refresh()
+                  refresh({ force: true, background: true })
                 );
               }}
             >

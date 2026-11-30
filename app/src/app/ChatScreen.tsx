@@ -367,7 +367,16 @@ export function ChatScreen({
   const setTab = useCallback((next: number) => {
     setShellTab(next);
   }, []);
+  const activeGameRef = useRef(false);
+  const [leaveGameNav, setLeaveGameNav] = useState<{
+    next: ShellNav;
+    after?: () => void;
+  } | null>(null);
   const setNav = useCallback((next: ShellNav) => {
+    if (getShellNav() === "games" && next !== "games" && activeGameRef.current) {
+      setLeaveGameNav({ next });
+      return;
+    }
     setShellNav(next);
   }, []);
   const [announceBoards, setAnnounceBoards] = useState<Conversation[]>([]);
@@ -618,6 +627,8 @@ export function ChatScreen({
   const gameStrokeSyncRef = useRef<ScribbleStrokeDispatchFn | null>(null);
   /** Avoid re-applying the same encrypted game_move on every inbox tick. */
   const appliedGameMsgIdsRef = useRef<Set<string>>(new Set());
+  /** Ignore historical finished-match rows from before this session on first inbox tick. */
+  const gameSessionStartedAtRef = useRef<string>(new Date().toISOString());
   const [pendingGameInvite, setPendingGameInvite] = useState<PendingGameInvite | null>(null);
   const [gameInviteBusy, setGameInviteBusy] = useState(false);
   const [pendingCalendarFocus, setPendingCalendarFocus] =
@@ -1139,14 +1150,23 @@ export function ChatScreen({
               (a, b) =>
                 a.sortAt.localeCompare(b.sortAt) || a.id.localeCompare(b.id)
             );
-            // UI mounted → live dispatcher only. Unmounted → session store only.
-            // Dual apply caused rematch double-swaps and stuck "opponent's turn".
-            const uiMounted = !!gameDispatchRef.current;
-            for (const { id, msg } of parsed) {
+            const newestMatchId = matchIdOf(parsed[parsed.length - 1]!.msg);
+            const sessionStart = gameSessionStartedAtRef.current;
+            // UI handles only the currently active game; anything else falls back to session store.
+            for (const { id, msg, sortAt } of parsed) {
               appliedGameMsgIdsRef.current.add(id);
-              if (uiMounted) {
-                gameDispatchRef.current?.(fromId, msg);
-              } else {
+              // On first inbox tick after restart, skip older rows from unrelated past matches.
+              const rowMatchId = matchIdOf(msg);
+              if (
+                sortAt < sessionStart &&
+                newestMatchId &&
+                rowMatchId &&
+                rowMatchId !== newestMatchId
+              ) {
+                continue;
+              }
+              const handled = gameDispatchRef.current?.(fromId, msg);
+              if (handled !== true) {
                 applyInboundToSession(fromId, msg, peerList, profile.id);
               }
             }
@@ -5695,7 +5715,11 @@ export function ChatScreen({
         nav={getShellNav()}
         gamesOn={gamesOn}
         onSettings={() => {
-          setNav("settings");
+          if (getShellNav() === "games" && activeGameRef.current) {
+            setLeaveGameNav({ next: "settings", after: () => onSettings?.() });
+            return;
+          }
+          setShellNav("settings");
           onSettings?.();
         }}
         setNav={setNav}
@@ -5747,11 +5771,12 @@ export function ChatScreen({
               sendGameMsg={sendGameMsg}
               dispatchRef={gameDispatchRef}
               strokeSyncRef={gameStrokeSyncRef}
+              activeGameRef={activeGameRef}
               pendingInvite={pendingGameInvite}
               onPendingConsumed={() => setPendingGameInvite(null)}
               replayLanMoves={async (peerId, matchId) => {
                 const conv = await peerApi.openDm(peerId);
-                const out: { sortAt: string; id: string; msg: GameMsg }[] = [];
+                const out: { sortAt: string; id: string; senderId: string; msg: GameMsg }[] = [];
                 let beforeSortKey: string | null = null;
                 let beforeId: string | null = null;
                 for (let pageN = 0; pageN < 20; pageN++) {
@@ -5778,6 +5803,7 @@ export function ChatScreen({
                         out.push({
                           sortAt: m.sort_at || m.created_at,
                           id: m.id,
+                          senderId: m.sender_id,
                           msg: gm,
                         });
                       }
@@ -5795,7 +5821,7 @@ export function ChatScreen({
                   (a, b) =>
                     a.sortAt.localeCompare(b.sortAt) || a.id.localeCompare(b.id)
                 );
-                return out.map((x) => x.msg);
+                return out.map((x) => ({ senderId: x.senderId, msg: x.msg }));
               }}
             />
           </Suspense>
@@ -7265,6 +7291,38 @@ export function ChatScreen({
           </Button>
           <Button color="warning" variant="contained" onClick={() => scanWarn?.onProceed()}>
             {scanWarn?.proceedLabel || "Send anyway"}
+          </Button>
+        </DialogActions>
+      </Dialog>
+
+      <Dialog
+        open={!!leaveGameNav}
+        onClose={() => setLeaveGameNav(null)}
+        maxWidth="xs"
+        fullWidth
+      >
+        <DialogTitle>Leave active game?</DialogTitle>
+        <DialogContent>
+          <Typography variant="body2">
+            You have a game in progress. Do you want to leave the game?
+          </Typography>
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setLeaveGameNav(null)}>Stay</Button>
+          <Button
+            color="warning"
+            variant="contained"
+            onClick={() => {
+              const target = leaveGameNav;
+              setLeaveGameNav(null);
+              activeGameRef.current = false;
+              if (target) {
+                setShellNav(target.next);
+                target.after?.();
+              }
+            }}
+          >
+            Leave game
           </Button>
         </DialogActions>
       </Dialog>

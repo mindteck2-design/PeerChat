@@ -10,7 +10,8 @@ export type GameMsg = {
 
 export type GameSendFn = (peerId: string, msg: GameMsg) => Promise<void>;
 
-export type GameDispatchFn = (fromId: string, msg: GameMsg) => void;
+/** Return true if a mounted game UI handled the message; false/void falls back to session store. */
+export type GameDispatchFn = (fromId: string, msg: GameMsg) => boolean | void;
 
 export type PendingGameInvite = {
   game: "ttt" | "rps" | "dab" | "scribble";
@@ -23,4 +24,9 @@ export type PendingGameInvite = {
   openOnly?: boolean;
 };
 
-export type GameReplayFn = (peerId: string, matchId: string) => Promise<GameMsg[]>;
+export type GameReplayEntry = {
+  senderId: string;
+  msg: GameMsg;
+};
+
+export type GameReplayFn = (peerId: string, matchId: string) => Promise<GameReplayEntry[]>;
