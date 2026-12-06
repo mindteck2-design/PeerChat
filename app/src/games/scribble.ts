@@ -22,11 +22,13 @@ export type ScribbleSyncPayload = {
   width?: number;
   /** True when this batch starts a new stroke (pen down). */
   start?: boolean;
+  /** Per-match secret exchanged over E2E-encrypted invite. */
+  token?: string;
   user_id?: string;
 };
 
 export type ScribbleMsg =
-  | { type: "invite"; matchId: string; fromName: string }
+  | { type: "invite"; matchId: string; fromName: string; syncToken?: string }
   | { type: "accept"; matchId: string }
   | { type: "decline"; matchId: string }
   | { type: "cancel"; matchId: string }
@@ -336,3 +338,10 @@ export const SCRIBBLE_COLORS = [
 ] as const;
 
 export const SCRIBBLE_WIDTHS = [2, 4, 8] as const;
+
+/** Cryptographically random hex token (128-bit) for matchId / ephemeral sync auth. */
+export function randomHexToken(bytes = 16): string {
+  const buf = new Uint8Array(bytes);
+  crypto.getRandomValues(buf);
+  return Array.from(buf, (b) => b.toString(16).padStart(2, "0")).join("");
+}

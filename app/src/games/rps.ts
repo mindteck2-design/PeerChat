@@ -47,6 +47,14 @@ export function rpsNeeded(format: MatchFormat) {
   return Math.ceil(format / 2);
 }
 
+/** Winner of a completed match, handling draws and sub-`needed` finishes. */
+export function rpsMatchWinner(state: RpsState): "me" | "them" | "draw" | null {
+  if (state.phase !== "done") return null;
+  if (state.myScore > state.theirScore) return "me";
+  if (state.theirScore > state.myScore) return "them";
+  return "draw";
+}
+
 /** Resolve a round once both choices are known. Returns updated state. */
 export function rpsResolveRound(
   state: RpsState,

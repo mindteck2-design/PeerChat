@@ -92,6 +92,7 @@ export function ScribbleCanvas({
   const remoteOpen = useRef<{ points: ScribblePoint[]; color: string; width: number } | null>(
     null
   );
+  const lastRemoteSeq = useRef(0);
   const sizeRef = useRef({ w: 1, h: 1, dpr: 1 });
   const colorRef = useRef(color);
   const widthRef = useRef(width);
@@ -227,6 +228,7 @@ export function ScribbleCanvas({
     remoteStrokes.current = [];
     remoteOpen.current = null;
     pending.current = [];
+    lastRemoteSeq.current = 0;
     redraw();
   }, [clearTick, redraw]);
 
@@ -240,13 +242,19 @@ export function ScribbleCanvas({
 
   useEffect(() => {
     inboundRef.current = (payload: ScribbleSyncPayload) => {
+      const seq = typeof payload.seq === "number" ? payload.seq : 0;
       if (payload.op === "clear") {
         remoteStrokes.current = [];
         remoteOpen.current = null;
         localStrokes.current = [];
+        lastRemoteSeq.current = seq;
         redraw();
         return;
       }
+      if (seq > 0 && seq <= lastRemoteSeq.current) {
+        return;
+      }
+      if (seq > 0) lastRemoteSeq.current = seq;
       if (payload.op === "undo") {
         if (remoteOpen.current) remoteOpen.current = null;
         else if (remoteStrokes.current.length) remoteStrokes.current.pop();
@@ -254,11 +262,15 @@ export function ScribbleCanvas({
         return;
       }
       if (payload.op === "stroke" && payload.points && payload.points.length) {
+        if (payload.points.length > 256) return;
         const color = payload.color || "#212121";
-        const w = payload.width || 4;
+        const w = Math.min(24, Math.max(1, Number(payload.width) || 4));
         if (payload.start || !remoteOpen.current) {
-          if (remoteOpen.current && remoteOpen.current.points.length > 1) {
+          if (remoteOpen.current && remoteOpen.current.points.length >= 1) {
             remoteStrokes.current.push(remoteOpen.current);
+            if (remoteStrokes.current.length > 500) {
+              remoteStrokes.current.shift();
+            }
           }
           remoteOpen.current = { points: [...payload.points], color, width: w };
         } else {
@@ -270,7 +282,7 @@ export function ScribbleCanvas({
             payload.points[0].y === open.points[open.points.length - 1].y
               ? 1
               : 0;
-          for (let i = startIdx; i < payload.points.length; i++) {
+          for (let i = startIdx; i < payload.points.length && open.points.length < 4096; i++) {
             open.points.push(payload.points[i]);
           }
         }

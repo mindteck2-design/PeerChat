@@ -63,42 +63,45 @@ export function resolveGameCardStatus(opts: {
     (r) => matchIdOf(r.msg) === mid && r.msg.game === opts.invite.game
   );
 
+  // Walk chronologically so later resign/rematch/result events override earlier ones.
+  let status: GameCardStatus = opts.mine ? "waiting" : "incoming";
   for (const r of related) {
     const t = r.msg.payload.type;
-    if (t === "result") {
+    if (t === "cancel") {
+      status = "canceled";
+    } else if (t === "decline") {
+      status = "declined";
+    } else if (t === "resign") {
+      status = r.senderId === opts.myId ? "resigned_you" : "resigned_them";
+    } else if (t === "result") {
       const p = r.msg.payload as { winnerId?: string | null };
-      if (p.winnerId == null) return "draw";
-      return p.winnerId === opts.myId ? "win" : "lose";
-    }
-  }
-  for (const r of related) {
-    const t = r.msg.payload.type;
-    if (t === "cancel") return "canceled";
-    if (t === "decline") return "declined";
-    if (t === "resign") {
-      return r.senderId === opts.myId ? "resigned_you" : "resigned_them";
-    }
-    if (
-      t === "accept" ||
-      t === "move" ||
-      t === "commit" ||
-      t === "reveal" ||
-      t === "round_start" ||
-      t === "guess" ||
-      t === "correct" ||
-      t === "timeout"
+      if (p.winnerId == null) status = "draw";
+      else status = p.winnerId === opts.myId ? "win" : "lose";
+    } else if (t === "rematch") {
+      status = "accepted";
+    } else if (
+      (status === "waiting" || status === "incoming") &&
+      (t === "accept" ||
+        t === "move" ||
+        t === "commit" ||
+        t === "reveal" ||
+        t === "round_start" ||
+        t === "guess" ||
+        t === "correct" ||
+        t === "timeout")
     ) {
-      return "accepted";
+      status = "accepted";
     }
   }
-  if (opts.createdAt) {
+  // Expire unanswered invites only — accepted/finished cards keep their status.
+  if ((status === "waiting" || status === "incoming") && opts.createdAt) {
     const ts = Date.parse(opts.createdAt);
     const now = opts.nowMs ?? Date.now();
     if (Number.isFinite(ts) && now - ts >= GAME_INVITE_TTL_MS) {
       return "expired";
     }
   }
-  return opts.mine ? "waiting" : "incoming";
+  return status;
 }
 
 export function GameInviteCard(props: {

@@ -54,11 +54,13 @@ export type ScribbleSession = {
   opponentId: string;
   opponentName: string;
   matchId: string;
+  /** Per-match secret exchanged over E2E DM invite to authenticate /v1/game-sync. */
+  syncToken?: string;
   /** Inviter draws round 1. */
   iAmInviter: boolean;
   state: ScribbleState;
   seq: number;
-  inboundInvite: { fromId: string; matchId: string } | null;
+  inboundInvite: { fromId: string; matchId: string; syncToken?: string } | null;
   mpError: string;
 };
 
@@ -240,6 +242,7 @@ const HISTORY_MAX = 40;
 
 export type GameHistoryEntry = {
   id: string;
+  matchId?: string;
   game: "ttt" | "rps" | "dab" | "scribble";
   at: string;
   opponentName: string;
@@ -268,13 +271,26 @@ export function pushGameHistory(entry: {
   matchId?: string;
 }) {
   const list = loadGameHistory();
-  const id = entry.matchId || `${entry.game}-${Date.now()}`;
-  // Avoid duplicate result rows for the same match.
-  if (list.some((x) => x.id === id)) return;
+  const now = Date.now();
+  // Deduplicate rapid duplicate result messages for the same game finish,
+  // while still allowing rematches (which reuse matchId later) to be recorded.
+  if (
+    entry.matchId &&
+    list.some((x) => {
+      const sameMatch = x.matchId === entry.matchId || x.id === entry.matchId;
+      if (!sameMatch) return false;
+      const prevTs = Date.parse(x.at);
+      return Number.isFinite(prevTs) && Math.abs(now - prevTs) < 15_000;
+    })
+  ) {
+    return;
+  }
+  const id = entry.matchId ? `${entry.matchId}-${now}` : `${entry.game}-${now}`;
   list.unshift({
     id,
+    matchId: entry.matchId,
     game: entry.game,
-    at: new Date().toISOString(),
+    at: new Date(now).toISOString(),
     opponentName: entry.opponentName,
     opponentId: entry.opponentId,
     outcome: entry.outcome,

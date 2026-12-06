@@ -89,7 +89,9 @@ export function conversationPreviewLine(
             ? "Rock Paper Scissors"
             : j?.game === "dab"
               ? "Dots & Boxes"
-              : "Game";
+              : j?.game === "scribble"
+                ? "Scribble"
+                : "Game";
       if (t === "invite") {
         body = senderId === myId ? `Game invite: ${g}` : `Invited you to ${g}`;
       } else if (t === "accept") body = `Accepted ${g}`;

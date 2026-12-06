@@ -879,6 +879,7 @@ function MessageListImpl({ vm }: { vm: ChatScreenVm }) {
                         matchId: gameMid,
                         fromId: m.sender_id,
                         fromName: gameFromName,
+                        alreadyAccepted: true,
                       };
                       if (gameMsg!.game === "rps") {
                         invite.format = (gameMsg!.payload as { format?: 1 | 3 | 5 }).format || 3;
@@ -886,6 +887,9 @@ function MessageListImpl({ vm }: { vm: ChatScreenVm }) {
                       if (gameMsg!.game === "dab") {
                         invite.rows = (gameMsg!.payload as { rows?: number }).rows || 4;
                         invite.cols = (gameMsg!.payload as { cols?: number }).cols || 4;
+                      }
+                      if (gameMsg!.game === "scribble") {
+                        invite.syncToken = (gameMsg!.payload as { syncToken?: string }).syncToken;
                       }
                       setPendingGameInvite(invite);
                       setNav("games");
@@ -907,7 +911,13 @@ function MessageListImpl({ vm }: { vm: ChatScreenVm }) {
                         setMessages((prev) => {
                           const byId = new Map(prev.map((x) => [x.id, x]));
                           for (const row of page.messages) byId.set(row.id, row);
-                          return prev.map((row) => byId.get(row.id) || row);
+                          const merged = Array.from(byId.values());
+                          merged.sort((a, b) => {
+                            const ak = a.sort_at || a.created_at;
+                            const bk = b.sort_at || b.created_at;
+                            return ak.localeCompare(bk) || a.id.localeCompare(b.id);
+                          });
+                          return merged;
                         });
                       }
                     } catch (err: any) {
@@ -934,6 +944,9 @@ function MessageListImpl({ vm }: { vm: ChatScreenVm }) {
                     if (gameMsg!.game === "dab") {
                       open.rows = (gameMsg!.payload as { rows?: number }).rows || 4;
                       open.cols = (gameMsg!.payload as { cols?: number }).cols || 4;
+                    }
+                    if (gameMsg!.game === "scribble") {
+                      open.syncToken = (gameMsg!.payload as { syncToken?: string }).syncToken;
                     }
                     setPendingGameInvite(open);
                     setNav("games");

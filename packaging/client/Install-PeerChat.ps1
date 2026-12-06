@@ -96,6 +96,17 @@ Copy-Item -Force $SourceExe $destExe
 Set-Content -Path (Join-Path $InstallRoot $VersionFile) -Value $version -Encoding ASCII
 Write-Step "Copied $ExeName → $InstallRoot"
 
+# Static firewall helper (Settings elevate + installer); never generate TEMP .ps1.
+$fwScriptName = "Configure-PeerChat-Firewall.ps1"
+$fwSrc = Join-Path $here $fwScriptName
+if (-not (Test-Path $fwSrc)) {
+    $fwSrc = Join-Path (Split-Path -Parent $SourceExe) $fwScriptName
+}
+if (Test-Path $fwSrc) {
+    Copy-Item -Force $fwSrc (Join-Path $InstallRoot $fwScriptName)
+    Write-Step "Copied $fwScriptName"
+}
+
 # -- Write uninstaller batch ---------------------------------------------------
 # Important: cannot rmdir the install folder while this .bat is still running from
 # it (Windows locks the path). We finish registry/shortcuts here, then hand off a
@@ -233,71 +244,30 @@ foreach ($k in $props.Keys) {
 Remove-Item -Recurse -Force "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$LegacyAppId" -ErrorAction SilentlyContinue
 Write-Step "Registered in Add/Remove Programs (HKCU)"
 
-# -- Windows Firewall (default on install; elevates once with UAC if needed) ---
-function Invoke-HiddenNetsh([string[]]$NetshArgs) {
-    # Hide conhost flashes; redirect so failures stay quiet.
-    $p = Start-Process -FilePath "netsh.exe" -ArgumentList $NetshArgs `
-        -WindowStyle Hidden -Wait -PassThru `
-        -RedirectStandardOutput "$env:TEMP\peerchat-netsh-out.txt" `
-        -RedirectStandardError "$env:TEMP\peerchat-netsh-err.txt" `
-        -ErrorAction SilentlyContinue
-    return ($p -and $p.ExitCode -eq 0)
-}
-function Test-PeerChatFirewall([string]$exePath) {
-    $tmp = Join-Path $env:TEMP "peerchat-fw-show.txt"
-    $p = Start-Process -FilePath "netsh.exe" `
-        -ArgumentList @("advfirewall","firewall","show","rule","name=PeerChat LAN","verbose") `
-        -WindowStyle Hidden -Wait -PassThru `
-        -RedirectStandardOutput $tmp `
-        -RedirectStandardError "$env:TEMP\peerchat-fw-show-err.txt" `
-        -ErrorAction SilentlyContinue
-    if (-not $p) { return $false }
-    $show = if (Test-Path $tmp) { Get-Content -Raw $tmp } else { "" }
-    return ($show -match [regex]::Escape($exePath)) -and ($show -match '(?i)Enabled:\s+Yes')
-}
-function Add-PeerChatFirewall([string]$exePath) {
-    Invoke-HiddenNetsh @("advfirewall","firewall","delete","rule","name=PeerChat LAN") | Out-Null
-    Invoke-HiddenNetsh @("advfirewall","firewall","delete","rule","name=PeerChat Ports") | Out-Null
-    Invoke-HiddenNetsh @("advfirewall","firewall","add","rule","name=PeerChat LAN","dir=in","action=allow","program=$exePath","protocol=UDP","profile=any","enable=yes") | Out-Null
-    Invoke-HiddenNetsh @("advfirewall","firewall","add","rule","name=PeerChat LAN","dir=in","action=allow","program=$exePath","protocol=TCP","profile=any","enable=yes") | Out-Null
-    Invoke-HiddenNetsh @("advfirewall","firewall","add","rule","name=PeerChat LAN","dir=out","action=allow","program=$exePath","protocol=UDP","profile=any","enable=yes") | Out-Null
-    Invoke-HiddenNetsh @("advfirewall","firewall","add","rule","name=PeerChat LAN","dir=out","action=allow","program=$exePath","protocol=TCP","profile=any","enable=yes") | Out-Null
-    Invoke-HiddenNetsh @("advfirewall","firewall","add","rule","name=PeerChat Ports","dir=in","action=allow","protocol=TCP","localport=9876-9899","profile=any","enable=yes") | Out-Null
-    Invoke-HiddenNetsh @("advfirewall","firewall","add","rule","name=PeerChat Ports","dir=in","action=allow","protocol=UDP","localport=41234","profile=any","enable=yes") | Out-Null
-    Invoke-HiddenNetsh @("advfirewall","firewall","add","rule","name=PeerChat Ports","dir=out","action=allow","protocol=TCP","remoteport=9876-9899","profile=any","enable=yes") | Out-Null
-    Invoke-HiddenNetsh @("advfirewall","firewall","add","rule","name=PeerChat Ports","dir=out","action=allow","protocol=UDP","remoteport=41234","profile=any","enable=yes") | Out-Null
-    return (Test-PeerChatFirewall $exePath)
-}
+# -- Windows Firewall (static script; elevates once with UAC if needed) --------
+# Prefer IT/GPO rules when present. Script uses domain+private profiles only.
+$fwInstalled = Join-Path $InstallRoot $fwScriptName
 try {
-    if (Add-PeerChatFirewall $destExe) {
-        Write-Step "Firewall: allowed inbound and outbound TCP/UDP for PeerChat (all profiles)"
-    } else {
-        # One Windows UAC consent prompt — Approve to enable LAN chat. Helper window stays hidden.
-        $exeEsc = $destExe.Replace("'", "''")
-        $fwCmd = @"
-`$ErrorActionPreference='SilentlyContinue'
-function HNetsh([string[]]`$a) {
-  Start-Process netsh.exe -ArgumentList `$a -WindowStyle Hidden -Wait | Out-Null
-}
-HNetsh @('advfirewall','firewall','delete','rule','name=PeerChat LAN')
-HNetsh @('advfirewall','firewall','delete','rule','name=PeerChat Ports')
-HNetsh @('advfirewall','firewall','add','rule','name=PeerChat LAN','dir=in','action=allow',"program=$exeEsc",'protocol=TCP','profile=any','enable=yes')
-HNetsh @('advfirewall','firewall','add','rule','name=PeerChat LAN','dir=in','action=allow',"program=$exeEsc",'protocol=UDP','profile=any','enable=yes')
-HNetsh @('advfirewall','firewall','add','rule','name=PeerChat LAN','dir=out','action=allow',"program=$exeEsc",'protocol=TCP','profile=any','enable=yes')
-HNetsh @('advfirewall','firewall','add','rule','name=PeerChat LAN','dir=out','action=allow',"program=$exeEsc",'protocol=UDP','profile=any','enable=yes')
-HNetsh @('advfirewall','firewall','add','rule','name=PeerChat Ports','dir=in','action=allow','protocol=TCP','localport=9876-9899','profile=any','enable=yes')
-HNetsh @('advfirewall','firewall','add','rule','name=PeerChat Ports','dir=in','action=allow','protocol=UDP','localport=41234','profile=any','enable=yes')
-HNetsh @('advfirewall','firewall','add','rule','name=PeerChat Ports','dir=out','action=allow','protocol=TCP','remoteport=9876-9899','profile=any','enable=yes')
-HNetsh @('advfirewall','firewall','add','rule','name=PeerChat Ports','dir=out','action=allow','protocol=UDP','remoteport=41234','profile=any','enable=yes')
-"@
-        Start-Process -FilePath powershell -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList @(
-            '-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-Command', $fwCmd
-        ) -ErrorAction SilentlyContinue | Out-Null
-        if (Test-PeerChatFirewall $destExe) {
-            Write-Step "Firewall: allowed after UAC consent"
+    $fwConfigured = $false
+    if (Test-Path $fwInstalled) {
+        & $fwInstalled -ExePath $destExe -Quiet
+        if ($LASTEXITCODE -eq 0) { $fwConfigured = $true }
+    }
+    if ($fwConfigured) {
+        Write-Step "Firewall: allowed inbound/outbound for PeerChat (domain, private)"
+    } elseif (Test-Path $fwInstalled) {
+        # One Windows UAC consent — elevate the shipped script (no TEMP .ps1).
+        $elev = Start-Process -FilePath powershell -Verb RunAs -Wait -WindowStyle Hidden -PassThru -ArgumentList @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $fwInstalled,
+            '-ExePath', $destExe, '-Quiet'
+        ) -ErrorAction SilentlyContinue
+        if ($elev -and $elev.ExitCode -eq 0) {
+            Write-Step "Firewall: allowed after UAC consent (domain, private)"
         } else {
             Write-Step "Firewall: not configured — use Settings → Network → Allow LAN through Firewall, or allow PeerChat in Windows Security"
         }
+    } else {
+        Write-Step "Firewall: helper script missing — use Settings → Network after launch"
     }
 } catch {
     Write-Step "Firewall: could not add rules automatically — use Settings → Network after launch"

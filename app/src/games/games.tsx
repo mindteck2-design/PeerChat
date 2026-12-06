@@ -38,10 +38,10 @@ import RestartAltIcon from "@mui/icons-material/RestartAltRounded";
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 
 import { newTttState, tttMove, tttStateFromBoard, type TttState, type TttMsg } from "./ttt";
-import { newRpsState, rpsResolveRound, type RpsState, type RpsMsg, type RpsChoice, type MatchFormat } from "./rps";
+import { newRpsState, rpsMatchWinner, rpsResolveRound, type RpsState, type RpsMsg, type RpsChoice, type MatchFormat } from "./rps";
 import { newDabState, dabMove, type DabState, type DabMsg, type EdgeId } from "./dab";
 import { new2048State, move2048, undo2048, type Direction } from "./g2048";
-import { newScribbleState, type ScribbleMsg } from "./scribble";
+import { newScribbleState, randomHexToken, type ScribbleMsg } from "./scribble";
 import { GameOverDialog, TurnBanner, type GameOutcome } from "./GameOverDialog";
 import { SnakeGame } from "../panels";
 import { peerHasLanIp, type Peer } from "../peer";
@@ -175,15 +175,14 @@ export function GamesHub({
 
   useEffect(() => subscribeGameSessions(() => setSessionTick((n) => n + 1)), []);
 
-  // Hub dispatcher: only claim the message when the matching game UI is active.
-  // Returning false lets ChatScreen fall back to applyInboundToSession so hub/other-game
-  // events aren't dropped while still preventing dual-apply on the active game.
+  // Hub dispatcher: forward to the mounted game UI and report whether it handled the game.
+  // If no matching game UI is mounted (e.g. on hub or playing a different game),
+  // ChatScreen falls back to applyInboundToSession so no messages are dropped.
   useEffect(() => {
     dispatchRef.current = (fromId, msg) => {
       setSessionTick((n) => n + 1);
-      if (activeRef.current === msg.game && childDispatch.current) {
-        childDispatch.current(fromId, msg);
-        return true;
+      if (childDispatch.current) {
+        return childDispatch.current(fromId, msg) === true;
       }
       return false;
     };
@@ -520,6 +519,9 @@ export function applyInboundToSession(
       return;
     }
     if (!s) return;
+    if ("matchId" in p && p.matchId && s.matchId && p.matchId !== s.matchId) {
+      return;
+    }
     if (p.type === "accept" && s.mpPhase === "inviting") {
       setRpsSession({
         ...s,
@@ -537,7 +539,7 @@ export function applyInboundToSession(
     } else if (p.type === "commit" && s.mpPhase === "playing") {
       setRpsSession({ ...s, theyCommitted: true });
     } else if (p.type === "reveal" && s.mpPhase === "playing") {
-      let nextSession: typeof s = { ...s, theirReveal: p.choice };
+      let nextSession: typeof s = { ...s, theyCommitted: true, theirReveal: p.choice };
       if (s.myChoice) {
         const next = rpsResolveRound(s.state, s.myChoice, p.choice);
         nextSession = {
@@ -549,9 +551,8 @@ export function applyInboundToSession(
           mpPhase: next.phase === "done" ? "done" : "playing",
         };
         if (next.phase === "done") {
-          const needed = Math.ceil(s.format / 2);
-          const winnerId =
-            next.myScore >= needed ? myId : next.theirScore >= needed ? fromId : null;
+          const w = rpsMatchWinner(next);
+          const winnerId = w === "me" ? myId : w === "them" ? fromId : null;
           pushGameHistory({
             game: "rps",
             matchId: s.matchId,
@@ -563,6 +564,17 @@ export function applyInboundToSession(
         }
       }
       setRpsSession(nextSession);
+    } else if (p.type === "rematch") {
+      setRpsSession({
+        ...s,
+        format: p.format,
+        state: newRpsState(p.format),
+        myChoice: null,
+        theyCommitted: false,
+        theirReveal: null,
+        mpPhase: "playing",
+        mpError: "",
+      });
     } else if (p.type === "result") {
       const outcome =
         p.winnerId == null ? "draw" : p.winnerId === myId ? "win" : "lose";
@@ -615,12 +627,26 @@ export function applyInboundToSession(
       return;
     }
     if (!s) return;
+    if ("matchId" in p && p.matchId && s.matchId && p.matchId !== s.matchId) {
+      return;
+    }
     if (p.type === "accept" && s.mpPhase === "inviting") {
       setDabSession({ ...s, mpPhase: "playing", mpError: "" });
     } else if (p.type === "decline" && s.mpPhase === "inviting") {
       setDabSession(null);
     } else if (p.type === "cancel") {
       if (s.mpPhase === "inviting" || s.mpPhase === "invited") setDabSession(null);
+    } else if (p.type === "rematch") {
+      setDabSession({
+        ...s,
+        rows: p.rows,
+        cols: p.cols,
+        state: newDabState(p.rows, p.cols),
+        seq: 0,
+        myPlayer: s.myPlayer === "A" ? "B" : "A",
+        mpPhase: "playing",
+        mpError: "",
+      });
     } else if (p.type === "move" && (s.mpPhase === "playing" || s.mpPhase === "done")) {
       // Skip force-turn on gaps — UI remount will replay history instead.
       if (typeof p.seq === "number" && p.seq > (s.seq || 0) + 1) return;
@@ -694,10 +720,11 @@ export function applyInboundToSession(
         opponentId: fromId,
         opponentName: peerName,
         matchId: p.matchId,
+        syncToken: p.syncToken,
         iAmInviter: false,
         state: newScribbleState(),
         seq: 0,
-        inboundInvite: { fromId, matchId: p.matchId },
+        inboundInvite: { fromId, matchId: p.matchId, syncToken: p.syncToken },
         mpError: "",
       });
       return;
@@ -1074,6 +1101,8 @@ function TicTacToe({
   const [mpError, setMpError] = useState("");
   const [peerLeft, setPeerLeft] = useState(false);
   const [seq, setSeq] = useState(0); // move sequence for ordering
+  const stateRef = useRef(state);
+  stateRef.current = state;
   const pendingConsumed = useRef(false);
   const restored = useRef(false);
   const replayed = useRef(false);
@@ -1129,6 +1158,9 @@ function TicTacToe({
         for (const { senderId, msg } of msgs) {
           if (msg.game !== "ttt") continue;
           const p = msg.payload as TttMsg;
+          if (p.type === "invite") {
+            role = senderId === myId ? "X" : "O";
+          }
           if (p.type === "accept") phase = "playing";
           if (p.type === "move") {
             if (Array.isArray(p.boardAfter) && p.boardAfter.length === 9) {
@@ -1142,12 +1174,7 @@ function TicTacToe({
           if (p.type === "rematch") {
             board = newTttState();
             if (p.senderRole === "X" || p.senderRole === "O") {
-              role =
-                senderId === myId
-                  ? p.senderRole
-                  : p.senderRole === "X"
-                    ? "O"
-                    : "X";
+              role = senderId === myId ? p.senderRole : p.senderRole === "X" ? "O" : "X";
             } else {
               role = role === "X" ? "O" : "X";
             }
@@ -1171,7 +1198,7 @@ function TicTacToe({
     return () => {
       cancel = true;
     };
-  }, [replayLanMoves, opponent, matchId, mode, mpPhase, myRole]);
+  }, [replayLanMoves, opponent, matchId, mode, mpPhase, myRole, myId]);
 
   // Persist LAN session so leaving the screen does not lose invite/play state.
   useEffect(() => {
@@ -1231,10 +1258,12 @@ function TicTacToe({
     setMpPhase("playing");
     setState(newTttState());
     setSeq(0);
-    sendGameMsg(fromPeer.user_id, {
-      game: "ttt",
-      payload: { type: "accept", matchId: pendingInvite.matchId },
-    }).catch(() => setMpError("Failed to accept invite."));
+    if (!pendingInvite.alreadyAccepted) {
+      sendGameMsg(fromPeer.user_id, {
+        game: "ttt",
+        payload: { type: "accept", matchId: pendingInvite.matchId },
+      }).catch(() => setMpError("Failed to accept invite."));
+    }
     onPendingConsumed?.();
   }, [pendingInvite, peers, sendGameMsg, onPendingConsumed]);
 
@@ -1249,7 +1278,7 @@ function TicTacToe({
   // Register inbound dispatcher
   useEffect(() => {
     dispatchRef.current = (fromId: string, msg: GameMsg) => {
-      if (msg.game !== "ttt") return;
+      if (msg.game !== "ttt") return false;
       const p = msg.payload as TttMsg;
       const fromPeer = peers.find((x) => x.user_id === fromId);
       const isSelf = fromId === myId;
@@ -1258,7 +1287,7 @@ function TicTacToe({
       const curRole = myRoleRef.current;
 
       if (p.type === "cancel") {
-        if (p.matchId && curMatchId && p.matchId !== curMatchId) return;
+        if (p.matchId && curMatchId && p.matchId !== curMatchId) return true;
         if (curPhase === "inviting" || curPhase === "invited" || inboundInvite) {
           mpPhaseRef.current = "idle";
           setInboundInvite(null);
@@ -1271,13 +1300,13 @@ function TicTacToe({
             );
           }
         }
-        return;
+        return true;
       }
 
-      if (!fromPeer) return;
+      if (!fromPeer) return true;
 
       if (p.type === "invite") {
-        if (curPhase !== "idle") return; // already in a game
+        if (curPhase !== "idle") return true; // already in a game
         mpPhaseRef.current = "invited";
         matchIdRef.current = p.matchId;
         myRoleRef.current = "O";
@@ -1307,12 +1336,14 @@ function TicTacToe({
         p.matchId === curMatchId
       ) {
         liveMoveGenRef.current += 1;
-        setState((prev) => {
-          if (prev.winner !== null && Array.isArray(p.boardAfter) && p.boardAfter.length === 9) {
-            // Late snapshot after result — still paint the winning board.
-            return tttStateFromBoard(p.boardAfter) ?? prev;
+        const prev = stateRef.current;
+        if (prev.winner !== null && Array.isArray(p.boardAfter) && p.boardAfter.length === 9) {
+          const snapped = tttStateFromBoard(p.boardAfter);
+          if (snapped) {
+            stateRef.current = snapped;
+            setState(snapped);
           }
-          if (prev.winner !== null) return prev;
+        } else if (prev.winner === null) {
           let next: TttState | null = null;
           if (Array.isArray(p.boardAfter) && p.boardAfter.length === 9) {
             next = tttStateFromBoard(p.boardAfter);
@@ -1320,27 +1351,29 @@ function TicTacToe({
             const expectedTurn = curRole === "X" ? "O" : "X";
             if (prev.turn === expectedTurn) next = tttMove(prev, p.index);
           }
-          if (!next) return prev;
-          if (next.winner !== null) {
-            mpPhaseRef.current = "done";
-            setMpPhase("done");
-            const winnerId =
-              next.winner === "draw" ? null : next.winner === curRole ? myId : fromId;
-            pushGameHistory({
-              game: "ttt",
-              matchId: p.matchId,
-              opponentId: fromId,
-              opponentName: fromPeer.display_name,
-              outcome: winnerId === null ? "draw" : winnerId === myId ? "win" : "lose",
-            });
-            onHistory?.();
-            void sendGameMsg(fromId, {
-              game: "ttt",
-              payload: { type: "result", matchId: p.matchId, winnerId },
-            });
+          if (next) {
+            stateRef.current = next;
+            setState(next);
+            if (next.winner !== null) {
+              mpPhaseRef.current = "done";
+              setMpPhase("done");
+              const winnerId =
+                next.winner === "draw" ? null : next.winner === curRole ? myId : fromId;
+              pushGameHistory({
+                game: "ttt",
+                matchId: p.matchId,
+                opponentId: fromId,
+                opponentName: fromPeer.display_name,
+                outcome: winnerId === null ? "draw" : winnerId === myId ? "win" : "lose",
+              });
+              onHistory?.();
+              void sendGameMsg(fromId, {
+                game: "ttt",
+                payload: { type: "result", matchId: p.matchId, winnerId },
+              });
+            }
           }
-          return next;
-        });
+        }
         seqRef.current += 1;
         setSeq(seqRef.current);
       }
@@ -1362,7 +1395,9 @@ function TicTacToe({
               : "X";
         myRoleRef.current = nextRole;
         setPeerLeft(false);
-        setState(newTttState());
+        const fresh = newTttState();
+        stateRef.current = fresh;
+        setState(fresh);
         setMpPhase("playing");
         setSeq(0);
         setMyRole(nextRole);
@@ -1389,6 +1424,7 @@ function TicTacToe({
           });
         }
       }
+      return true;
     };
     return () => { dispatchRef.current = null; };
   }, [peers, myId, inboundInvite, dispatchRef, sendGameMsg, onHistory]);
@@ -1417,7 +1453,7 @@ function TicTacToe({
 
   function handleInvite(peer: Peer) {
     setPickerOpen(false);
-    const mid = `ttt-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const mid = `ttt-${randomHexToken(12)}`;
     setMatchId(mid);
     setOpponent(peer);
     setMyRole("X");
@@ -1752,6 +1788,7 @@ function RockPaperScissors({
   const restored = useRef(false);
   const replayed = useRef(false);
   const [resultDismissed, setResultDismissed] = useState(false);
+  const revealedRoundRef = useRef(-1);
 
   const roundNum = state.rounds.length;
   const mpPhaseRef = useRef<MpPhase>(mpPhase);
@@ -1806,52 +1843,55 @@ function RockPaperScissors({
         const msgs = await replayLanMoves(opponent.user_id, matchId);
         if (cancel || liveMoveGenRef.current !== startGen || !msgs.length) return;
         let fmt = format;
-        let board = newRpsState(fmt);
         let phase: MpPhase = "playing";
-        const myReveals = new Map<number, RpsChoice>();
-        const peerReveals = new Map<number, RpsChoice>();
-        const peerCommits = new Set<number>();
+        let myReveals = new Map<number, RpsChoice>();
+        let theirReveals = new Map<number, RpsChoice>();
+        let theirCommits = new Set<number>();
         for (const { senderId, msg } of msgs) {
           if (msg.game !== "rps") continue;
           const p = msg.payload as RpsMsg;
+          if (p.type === "invite") {
+            fmt = p.format;
+          }
           if (p.type === "accept") phase = "playing";
           if (p.type === "rematch") {
             fmt = p.format;
-            board = newRpsState(fmt);
             phase = "playing";
-            myReveals.clear();
-            peerReveals.clear();
-            peerCommits.clear();
+            myReveals = new Map();
+            theirReveals = new Map();
+            theirCommits = new Set();
           }
           if (p.type === "commit" && senderId !== myId) {
-            peerCommits.add(p.round);
+            theirCommits.add(p.round);
           }
           if (p.type === "reveal") {
             if (senderId === myId) myReveals.set(p.round, p.choice);
-            else peerReveals.set(p.round, p.choice);
-            while (
-              board.phase !== "done" &&
-              myReveals.has(board.rounds.length) &&
-              peerReveals.has(board.rounds.length)
-            ) {
-              const r = board.rounds.length;
-              board = rpsResolveRound(board, myReveals.get(r)!, peerReveals.get(r)!);
-              if (board.phase === "done") phase = "done";
+            else {
+              theirCommits.add(p.round);
+              theirReveals.set(p.round, p.choice);
             }
           }
           if (p.type === "result" || p.type === "resign") phase = "done";
         }
-        if (cancel) return;
+        let board = newRpsState(fmt);
+        let r = 0;
+        while (board.phase !== "done" && myReveals.has(r) && theirReveals.has(r)) {
+          board = rpsResolveRound(board, myReveals.get(r)!, theirReveals.get(r)!);
+          r += 1;
+        }
+        if (board.phase === "done") phase = "done";
         const curRound = board.rounds.length;
-        const curMyChoice = myReveals.get(curRound) ?? null;
-        const curPeerReveal = peerReveals.get(curRound) ?? null;
-        const curPeerCommitted = peerCommits.has(curRound) || curPeerReveal !== null;
+        const replayedMyChoice = myReveals.get(curRound) ?? null;
+        const peerCommitted = theirCommits.has(curRound) || theirReveals.has(curRound);
+        const peerReveal = theirReveals.get(curRound) ?? null;
+        if (cancel || liveMoveGenRef.current !== startGen) return;
         setFormat(fmt);
         setState(board);
         setMpPhase(phase);
-        setMyChoice(curMyChoice);
-        setTheyCommitted(curPeerCommitted);
-        setTheirReveal(curPeerReveal);
+        setMyChoice(replayedMyChoice);
+        if (replayedMyChoice) revealedRoundRef.current = curRound;
+        setTheyCommitted(peerCommitted);
+        setTheirReveal(peerReveal);
       } catch {
         /* keep restored session */
       }
@@ -1859,7 +1899,7 @@ function RockPaperScissors({
     return () => {
       cancel = true;
     };
-  }, [replayLanMoves, opponent, matchId, mode, mpPhase, format]);
+  }, [replayLanMoves, opponent, matchId, mode, mpPhase, format, myId]);
 
   useEffect(() => {
     if (mode !== "lan") return;
@@ -1925,10 +1965,13 @@ function RockPaperScissors({
     setMyChoice(null);
     setTheyCommitted(false);
     setTheirReveal(null);
-    sendGameMsg(fromPeer.user_id, {
-      game: "rps",
-      payload: { type: "accept", matchId: pendingInvite.matchId },
-    }).catch(() => setMpError("Failed to accept invite."));
+    revealedRoundRef.current = -1;
+    if (!pendingInvite.alreadyAccepted) {
+      sendGameMsg(fromPeer.user_id, {
+        game: "rps",
+        payload: { type: "accept", matchId: pendingInvite.matchId },
+      }).catch(() => setMpError("Failed to accept invite."));
+    }
     onPendingConsumed?.();
   }, [pendingInvite, peers, sendGameMsg, onPendingConsumed]);
 
@@ -1942,7 +1985,7 @@ function RockPaperScissors({
 
   useEffect(() => {
     dispatchRef.current = (fromId: string, msg: GameMsg) => {
-      if (msg.game !== "rps") return;
+      if (msg.game !== "rps") return false;
       const p = msg.payload as RpsMsg;
       const fromPeer = peers.find((x) => x.user_id === fromId);
       const isSelf = fromId === myId;
@@ -1951,7 +1994,7 @@ function RockPaperScissors({
       const curRound = roundNumRef.current;
 
       if (p.type === "cancel") {
-        if (p.matchId && curMatchId && p.matchId !== curMatchId) return;
+        if (p.matchId && curMatchId && p.matchId !== curMatchId) return true;
         if (curPhase === "inviting" || curPhase === "invited" || inboundInvite) {
           mpPhaseRef.current = "idle";
           setInboundInvite(null);
@@ -1964,13 +2007,13 @@ function RockPaperScissors({
             );
           }
         }
-        return;
+        return true;
       }
 
-      if (!fromPeer) return;
+      if (!fromPeer) return true;
 
       if (p.type === "invite") {
-        if (curPhase !== "idle") return;
+        if (curPhase !== "idle") return true;
         mpPhaseRef.current = "invited";
         matchIdRef.current = p.matchId;
         setPeerLeft(false);
@@ -1987,6 +2030,7 @@ function RockPaperScissors({
         setMyChoice(null);
         setTheyCommitted(false);
         setTheirReveal(null);
+        revealedRoundRef.current = -1;
         setMpError("");
       }
       if (p.type === "decline" && curPhase === "inviting") {
@@ -2012,13 +2056,14 @@ function RockPaperScissors({
         p.round >= curRound
       ) {
         liveMoveGenRef.current += 1;
+        setTheyCommitted(true);
         setTheirReveal(p.choice);
       }
       if (p.type === "result" && p.matchId === curMatchId) {
         mpPhaseRef.current = "done";
         setMpPhase("done");
       }
-      if (p.type === "rematch" && (curPhase === "done" || curPhase === "playing")) {
+      if (p.type === "rematch" && (curPhase === "done" || curPhase === "playing") && p.matchId === curMatchId) {
         liveMoveGenRef.current += 1;
         mpPhaseRef.current = "playing";
         formatRef.current = p.format;
@@ -2030,6 +2075,7 @@ function RockPaperScissors({
         setMyChoice(null);
         setTheyCommitted(false);
         setTheirReveal(null);
+        revealedRoundRef.current = -1;
       }
       if (p.type === "resign") {
         const wasPlaying = curPhase === "playing";
@@ -2049,9 +2095,19 @@ function RockPaperScissors({
           onHistory?.();
         }
       }
+      return true;
     };
     return () => { dispatchRef.current = null; };
   }, [peers, myId, inboundInvite, dispatchRef, onHistory]);
+
+  // Reveal our choice only once both players have committed for this round.
+  useEffect(() => {
+    if (mode !== "lan" || mpPhase !== "playing") return;
+    if (!myChoice || !theyCommitted) return;
+    if (revealedRoundRef.current === roundNum) return;
+    revealedRoundRef.current = roundNum;
+    void sendMsg({ type: "reveal", matchId, round: roundNum, choice: myChoice });
+  }, [mode, mpPhase, myChoice, theyCommitted, roundNum, matchId, sendMsg]);
 
   // When both LAN choices are known, resolve the round
   useEffect(() => {
@@ -2065,9 +2121,8 @@ function RockPaperScissors({
     if (next.phase === "done") {
       setMpPhase("done");
       if (mode === "lan" && opponent && matchId) {
-        const needed = Math.ceil(format / 2);
-        const winnerId =
-          next.myScore >= needed ? myId : next.theirScore >= needed ? opponent.user_id : null;
+        const w = rpsMatchWinner(next);
+        const winnerId = w === "me" ? myId : w === "them" ? opponent.user_id : null;
         pushGameHistory({
           game: "rps",
           matchId,
@@ -2086,15 +2141,13 @@ function RockPaperScissors({
   async function lanChoose(choice: RpsChoice) {
     if (mpPhase !== "playing" || myChoice) return;
     setMyChoice(choice);
-    // Send commit (hides choice) then reveal once they also commit
+    // Commit first without revealing; reveal is sent automatically once both commit.
     await sendMsg({ type: "commit", matchId, round: roundNum });
-    // Reveal immediately after commit — the peer resolves when they have both
-    await sendMsg({ type: "reveal", matchId, round: roundNum, choice });
   }
 
   function handleInvite(peer: Peer) {
     setPickerOpen(false);
-    const mid = `rps-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const mid = `rps-${randomHexToken(12)}`;
     setMatchId(mid);
     setOpponent(peer);
     setMpPhase("inviting");
@@ -2177,6 +2230,10 @@ function RockPaperScissors({
     setMyChoice(null);
     setTheyCommitted(false);
     setTheirReveal(null);
+    revealedRoundRef.current = -1;
+    setLocalP1Choice(null);
+    setLocalP2Choice(null);
+    setLocalRevealed(false);
     if (mode === "lan") {
       setMpPhase("playing");
       await sendMsg({ type: "rematch", matchId, format });
@@ -2210,15 +2267,13 @@ function RockPaperScissors({
   }
 
   const winnerLabel = () => {
-    const needed = Math.ceil(format / 2);
+    const w = rpsMatchWinner(state);
+    if (!w) return null;
+    if (w === "draw") return "It's a draw!";
     if (mode === "local") {
-      if (state.myScore >= needed) return "Player 1 wins the match!";
-      if (state.theirScore >= needed) return "Player 2 wins the match!";
-    } else {
-      if (state.myScore >= needed) return "You win the match!";
-      if (state.theirScore >= needed) return `${opponent?.display_name} wins the match!`;
+      return w === "me" ? "Player 1 wins the match!" : "Player 2 wins the match!";
     }
-    return null;
+    return w === "me" ? "You win the match!" : `${opponent?.display_name || "Opponent"} wins the match!`;
   };
 
   return (
@@ -2384,16 +2439,16 @@ function RockPaperScissors({
       )}
 
       {/* Match done */}
-      {(state.phase === "done" || (mode === "local" && state.phase === "choosing" && state.rounds.length > 0 && winnerLabel())) && winnerLabel() && (
+      {(state.phase === "done" || (mode === "lan" && mpPhase === "done")) && (
         <Box sx={{ mt: 2 }}>
-          <Alert severity={state.myScore > state.theirScore ? "success" : state.myScore === state.theirScore ? "info" : "error"}>
-            {winnerLabel()}
-          </Alert>
-          {!peerLeft && (
-            <Button variant="contained" sx={{ mt: 1 }} onClick={rematch}>
-              {mode === "lan" ? "Rematch" : "Play again"}
-            </Button>
+          {winnerLabel() && (
+            <Alert severity={state.myScore > state.theirScore ? "success" : state.myScore === state.theirScore ? "info" : "error"}>
+              {winnerLabel()}
+            </Alert>
           )}
+          <Button variant="contained" sx={{ mt: 1 }} onClick={rematch}>
+            {mode === "lan" ? "Rematch" : "Play again"}
+          </Button>
         </Box>
       )}
 
@@ -2482,6 +2537,8 @@ function DotsAndBoxes({
   const [resyncTick, setResyncTick] = useState(0);
   const [resultDismissed, setResultDismissed] = useState(false);
   const [peerLeft, setPeerLeft] = useState(false);
+  const stateRef = useRef(state);
+  stateRef.current = state;
   const pendingConsumed = useRef(false);
   const restored = useRef(false);
   const replayed = useRef(false);
@@ -2543,11 +2600,16 @@ function DotsAndBoxes({
         const msgs = await replayLanMoves(opponent.user_id, matchId);
         if (cancel || liveMoveGenRef.current !== startGen || !msgs.length) return;
         let board = newDabState(state.rows, state.cols);
+        let player: "A" | "B" = myPlayer;
         let phase: MpPhase = "playing";
         let moveSeq = 0;
-        for (const { msg } of msgs) {
+        for (const { senderId, msg } of msgs) {
           if (msg.game !== "dab") continue;
           const p = msg.payload as DabMsg;
+          if (p.type === "invite") {
+            board = newDabState(p.rows, p.cols);
+            player = senderId === myId ? "A" : "B";
+          }
           if (p.type === "accept") phase = "playing";
           if (p.type === "move") {
             const next = dabMove(board, p.edge);
@@ -2558,14 +2620,17 @@ function DotsAndBoxes({
             }
           }
           if (p.type === "rematch") {
-            board = newDabState(board.rows, board.cols);
+            board = newDabState(p.rows, p.cols);
+            player = player === "A" ? "B" : "A";
             phase = "playing";
             moveSeq = 0;
           }
           if (p.type === "result" || p.type === "resign") phase = "done";
         }
         if (cancel) return;
+        stateRef.current = board;
         setState(board);
+        setMyPlayer(player);
         setMpPhase(phase);
         setSeq(moveSeq);
         setMpError("");
@@ -2576,7 +2641,7 @@ function DotsAndBoxes({
     return () => {
       cancel = true;
     };
-  }, [replayLanMoves, opponent, matchId, mode, mpPhase, state.rows, state.cols, resyncTick]);
+  }, [replayLanMoves, opponent, matchId, mode, mpPhase, state.rows, state.cols, resyncTick, myPlayer, myId]);
 
   useEffect(() => {
     if (mode !== "lan") return;
@@ -2645,16 +2710,18 @@ function DotsAndBoxes({
     setMpPhase("playing");
     setState(newDabState(rows, cols));
     setSeq(0);
-    sendGameMsg(fromPeer.user_id, {
-      game: "dab",
-      payload: { type: "accept", matchId: pendingInvite.matchId },
-    }).catch(() => setMpError("Failed to accept invite."));
+    if (!pendingInvite.alreadyAccepted) {
+      sendGameMsg(fromPeer.user_id, {
+        game: "dab",
+        payload: { type: "accept", matchId: pendingInvite.matchId },
+      }).catch(() => setMpError("Failed to accept invite."));
+    }
     onPendingConsumed?.();
   }, [pendingInvite, peers, sendGameMsg, onPendingConsumed]);
 
   useEffect(() => {
     dispatchRef.current = (fromId: string, msg: GameMsg) => {
-      if (msg.game !== "dab") return;
+      if (msg.game !== "dab") return false;
       const p = msg.payload as DabMsg;
       const fromPeer = peers.find((x) => x.user_id === fromId);
       const isSelf = fromId === myId;
@@ -2663,7 +2730,7 @@ function DotsAndBoxes({
       const curPlayer = myPlayerRef.current;
 
       if (p.type === "cancel") {
-        if (p.matchId && curMatchId && p.matchId !== curMatchId) return;
+        if (p.matchId && curMatchId && p.matchId !== curMatchId) return true;
         if (curPhase === "inviting" || curPhase === "invited" || inboundInvite) {
           mpPhaseRef.current = "idle";
           setInboundInvite(null);
@@ -2676,13 +2743,13 @@ function DotsAndBoxes({
             );
           }
         }
-        return;
+        return true;
       }
 
-      if (!fromPeer) return;
+      if (!fromPeer) return true;
 
       if (p.type === "invite") {
-        if (curPhase !== "idle") return;
+        if (curPhase !== "idle") return true;
         mpPhaseRef.current = "invited";
         matchIdRef.current = p.matchId;
         myPlayerRef.current = "B";
@@ -2716,49 +2783,51 @@ function DotsAndBoxes({
           replayed.current = false;
           setResyncTick((n) => n + 1);
           setMpError("Re-syncing board…");
-          return;
+          return true;
         }
         liveMoveGenRef.current += 1;
         const expectedPlayer = curPlayer === "A" ? "B" : "A";
-        setState((prev) => {
-          if (prev.done) return prev;
+        const prev = stateRef.current;
+        if (!prev.done) {
           if (prev.turn !== expectedPlayer) {
             // Out of order without a clean seq — wait for replay.
             replayed.current = false;
             setResyncTick((n) => n + 1);
-            return prev;
+            return true;
           }
           const next = dabMove(prev, p.edge);
-          if (!next) return prev;
-          if (next.done) {
-            mpPhaseRef.current = "done";
-            setMpPhase("done");
-            const winnerId =
-              next.scoreA === next.scoreB
-                ? null
-                : next.scoreA > next.scoreB
-                  ? curPlayer === "A"
-                    ? myId
-                    : fromId
-                  : curPlayer === "B"
-                    ? myId
-                    : fromId;
-            pushGameHistory({
-              game: "dab",
-              matchId: p.matchId,
-              opponentId: fromId,
-              opponentName: fromPeer.display_name,
-              outcome: winnerId === null ? "draw" : winnerId === myId ? "win" : "lose",
-              detail: `${next.scoreA}–${next.scoreB}`,
-            });
-            onHistory?.();
-            void sendGameMsg(fromId, {
-              game: "dab",
-              payload: { type: "result", matchId: p.matchId, winnerId },
-            });
+          if (next) {
+            stateRef.current = next;
+            setState(next);
+            if (next.done) {
+              mpPhaseRef.current = "done";
+              setMpPhase("done");
+              const winnerId =
+                next.scoreA === next.scoreB
+                  ? null
+                  : next.scoreA > next.scoreB
+                    ? curPlayer === "A"
+                      ? myId
+                      : fromId
+                    : curPlayer === "B"
+                      ? myId
+                      : fromId;
+              pushGameHistory({
+                game: "dab",
+                matchId: p.matchId,
+                opponentId: fromId,
+                opponentName: fromPeer.display_name,
+                outcome: winnerId === null ? "draw" : winnerId === myId ? "win" : "lose",
+                detail: `${next.scoreA}–${next.scoreB}`,
+              });
+              onHistory?.();
+              void sendGameMsg(fromId, {
+                game: "dab",
+                payload: { type: "result", matchId: p.matchId, winnerId },
+              });
+            }
           }
-          return next;
-        });
+        }
         seqRef.current = typeof p.seq === "number" ? p.seq : seqRef.current + 1;
         setSeq(seqRef.current);
       }
@@ -2766,14 +2835,16 @@ function DotsAndBoxes({
         mpPhaseRef.current = "done";
         setMpPhase("done");
       }
-      if (p.type === "rematch") {
+      if (p.type === "rematch" && p.matchId === curMatchId) {
         liveMoveGenRef.current += 1;
         mpPhaseRef.current = "playing";
         seqRef.current = 0;
         const nextPlayer: "A" | "B" = curPlayer === "A" ? "B" : "A";
         myPlayerRef.current = nextPlayer;
         setPeerLeft(false);
-        setState(newDabState(p.rows, p.cols));
+        const fresh = newDabState(p.rows, p.cols);
+        stateRef.current = fresh;
+        setState(fresh);
         setMpPhase("playing");
         setSeq(0);
         setMyPlayer(nextPlayer);
@@ -2800,13 +2871,14 @@ function DotsAndBoxes({
           });
         }
       }
+      return true;
     };
     return () => { dispatchRef.current = null; };
   }, [peers, myId, inboundInvite, dispatchRef, sendGameMsg, onHistory]);
 
   function handleInvite(peer: Peer) {
     setPickerOpen(false);
-    const mid = `dab-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const mid = `dab-${randomHexToken(12)}`;
     setMatchId(mid);
     setOpponent(peer);
     setMyPlayer("A");

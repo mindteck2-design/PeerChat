@@ -54,6 +54,7 @@ if errorlevel 1 (
 > "!STAGE!\VERSION.txt" echo !APPVER!
 copy /Y ..\packaging\client\Install-PeerChat.ps1 "!STAGE!\" >nul
 copy /Y ..\packaging\client\Install-PeerChat.bat "!STAGE!\" >nul
+copy /Y ..\packaging\client\Configure-PeerChat-Firewall.ps1 "!STAGE!\" >nul
 copy /Y ..\packaging\client\Force-Uninstall-PeerChat.ps1 "!STAGE!\" >nul
 copy /Y ..\packaging\client\SETUP_README.txt "!STAGE!\README.txt" >nul
 if exist "src-tauri\icons\peerchat-nsis.ico" copy /Y "src-tauri\icons\peerchat-nsis.ico" "!STAGE!\PeerChat.ico" >nul

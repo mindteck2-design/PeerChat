@@ -39,6 +39,7 @@ import {
   newScribbleState,
   pickWordEntry,
   wordLetterCount,
+  randomHexToken,
   type ScribbleMsg,
   type ScribbleState,
   type ScribbleSyncPayload,
@@ -169,6 +170,7 @@ export function ScribbleGame({
 }) {
   const [mpPhase, setMpPhase] = useState<MpPhase>("idle");
   const [matchId, setMatchId] = useState("");
+  const [syncToken, setSyncToken] = useState("");
   const [opponent, setOpponent] = useState<Peer | null>(null);
   const [iAmInviter, setIAmInviter] = useState(true);
   const [state, setState] = useState<ScribbleState>(() => newScribbleState());
@@ -177,6 +179,7 @@ export function ScribbleGame({
   const [inboundInvite, setInboundInvite] = useState<{
     from: Peer;
     matchId: string;
+    syncToken?: string;
   } | null>(null);
   const [color, setColor] = useState<string>(SCRIBBLE_COLORS[0]);
   const [penWidth, setPenWidth] = useState<number>(SCRIBBLE_WIDTHS[1]);
@@ -203,6 +206,7 @@ export function ScribbleGame({
   const syncQueued = useRef<ScribbleSyncPayload | null>(null);
   const stateRef = useRef(state);
   const matchIdRef = useRef(matchId);
+  const syncTokenRef = useRef(syncToken);
   const mpPhaseRef = useRef(mpPhase);
   const opponentRef = useRef(opponent);
   const pendingConsumed = useRef(false);
@@ -228,6 +232,7 @@ export function ScribbleGame({
 
   stateRef.current = state;
   matchIdRef.current = matchId;
+  syncTokenRef.current = syncToken;
   mpPhaseRef.current = mpPhase;
   opponentRef.current = opponent;
 
@@ -235,14 +240,16 @@ export function ScribbleGame({
     (patch: Partial<{
       mpPhase: MpPhase;
       matchId: string;
+      syncToken: string;
       opponent: Peer | null;
       iAmInviter: boolean;
       state: ScribbleState;
       mpError: string;
-      inboundInvite: { from: Peer; matchId: string } | null;
+      inboundInvite: { from: Peer; matchId: string; syncToken?: string } | null;
     }>) => {
       const nextPhase = patch.mpPhase ?? mpPhaseRef.current;
       const nextMatch = patch.matchId ?? matchIdRef.current;
+      const nextToken = patch.syncToken !== undefined ? patch.syncToken : syncTokenRef.current;
       const nextOpp = patch.opponent !== undefined ? patch.opponent : opponentRef.current;
       const nextState = patch.state ?? stateRef.current;
       const nextErr = patch.mpError !== undefined ? patch.mpError : mpError;
@@ -258,11 +265,12 @@ export function ScribbleGame({
         opponentId: nextOpp?.user_id || inv?.from.user_id || "",
         opponentName: nextOpp?.display_name || inv?.from.display_name || "Peer",
         matchId: nextMatch,
+        syncToken: nextToken || undefined,
         iAmInviter: patch.iAmInviter ?? iAmInviter,
         state: nextState,
         seq: syncSeqRef.current,
         inboundInvite: inv
-          ? { fromId: inv.from.user_id, matchId: inv.matchId }
+          ? { fromId: inv.from.user_id, matchId: inv.matchId, syncToken: inv.syncToken }
           : null,
         mpError: nextErr,
       });
@@ -280,6 +288,7 @@ export function ScribbleGame({
     if (!s || s.mpPhase === "idle") return;
     const peer = peers.find((p) => p.user_id === s.opponentId) || null;
     setMatchId(s.matchId);
+    setSyncToken(s.syncToken || "");
     setMpPhase(s.mpPhase);
     setOpponent(peer);
     setIAmInviter(s.iAmInviter);
@@ -288,7 +297,13 @@ export function ScribbleGame({
     syncSeqRef.current = s.seq;
     if (s.inboundInvite) {
       const from = peers.find((p) => p.user_id === s.inboundInvite!.fromId);
-      if (from) setInboundInvite({ from, matchId: s.inboundInvite.matchId });
+      if (from) {
+        setInboundInvite({
+          from,
+          matchId: s.inboundInvite.matchId,
+          syncToken: s.inboundInvite.syncToken,
+        });
+      }
     }
   }, [peers, pendingInvite]);
 
@@ -322,7 +337,10 @@ export function ScribbleGame({
     }
     syncInFlight.current = true;
     try {
-      await peerApi.sendGameSync(peerId, payload as unknown as Record<string, unknown>);
+      const outbound: ScribbleSyncPayload = syncTokenRef.current
+        ? { ...payload, token: syncTokenRef.current }
+        : payload;
+      await peerApi.sendGameSync(peerId, outbound as unknown as Record<string, unknown>);
     } catch {
       /* drop — next batch continues */
     } finally {
@@ -338,10 +356,11 @@ export function ScribbleGame({
   }, []);
 
   const beginRound = useCallback(
-    async (round: number, drawerId: string) => {
+    async (round: number, drawerId: string, baseState?: ScribbleState) => {
       if (startingRound.current) return;
       startingRound.current = true;
       try {
+        const cur = baseState ?? stateRef.current;
         const picked = drawerId === myId ? pickWordEntry() : null;
         const word = picked ? picked.word : "";
         const category = picked ? picked.category : "";
@@ -349,7 +368,7 @@ export function ScribbleGame({
         const wordHint = picked ? makeWordMask(word) : "";
         const endsAt = Date.now() + SCRIBBLE_ROUND_SEC * 1000;
         const next: ScribbleState = {
-          ...stateRef.current,
+          ...cur,
           round,
           drawerId,
           word,
@@ -367,6 +386,7 @@ export function ScribbleGame({
         setWaitingNextRound(false);
         setEraserOn(false);
         setGuessLog([]);
+        stateRef.current = next;
         setState(next);
         // Drawer clears locally; guesser clears on inbound round_start (synced).
         if (drawerId === myId) clearCanvasLocal();
@@ -474,20 +494,43 @@ export function ScribbleGame({
         await finishMatch(myScore, theirScore);
         return;
       }
-
-      // Next drawer is the previous guesser.
-      const nextDrawer = s.drawerId === myId
-        ? opponentRef.current?.user_id || ""
-        : myId;
-      // Only the next drawer starts the following round.
-      if (nextDrawer === myId) {
-        window.setTimeout(() => {
-          void beginRound(s.round + 1, myId);
-        }, 1500);
-      }
     },
-    [beginRound, clearCanvasLocal, finishMatch, myId, persist, stopRoundRetry]
+    [clearCanvasLocal, finishMatch, myId, persist, stopRoundRetry]
   );
+
+  // Drive round starts deterministically, including when returning after an unmounted accept or round_over.
+  useEffect(() => {
+    if (mpPhase !== "playing" || !opponent) return;
+    if (state.phase === "lobby" && iAmInviter && !state.drawerId) {
+      void beginRound(1, myId);
+      return;
+    }
+    if (state.phase === "round_over") {
+      if (isMatchOver(state.myScore, state.theirScore, state.round)) {
+        void finishMatch(state.myScore, state.theirScore);
+        return;
+      }
+      const nextDrawer = state.drawerId === myId ? opponent.user_id : myId;
+      if (nextDrawer === myId) {
+        const t = window.setTimeout(() => {
+          void beginRound(state.round + 1, myId);
+        }, 1500);
+        return () => window.clearTimeout(t);
+      }
+    }
+  }, [
+    mpPhase,
+    opponent,
+    state.phase,
+    state.round,
+    state.drawerId,
+    state.myScore,
+    state.theirScore,
+    iAmInviter,
+    myId,
+    beginRound,
+    finishMatch,
+  ]);
 
   // Guesser stuck without drawerId → periodically ask drawer to re-send round_start.
   useEffect(() => {
@@ -589,10 +632,12 @@ export function ScribbleGame({
 
     const existing = getScribbleSession();
     const sameMatch = existing && existing.matchId === pendingInvite.matchId;
+    const tok = pendingInvite.syncToken || (sameMatch ? existing.syncToken : "") || "";
 
     if (pendingInvite.openOnly) {
       setOpponent(fromPeer);
       setMatchId(pendingInvite.matchId);
+      setSyncToken(tok);
       if (sameMatch) {
         setMpPhase(existing.mpPhase);
         setState(existing.state);
@@ -607,6 +652,7 @@ export function ScribbleGame({
     // Chat card already sent accept — never clobber a live drawing session.
     setOpponent(fromPeer);
     setMatchId(pendingInvite.matchId);
+    setSyncToken(tok);
     setIAmInviter(false);
     setInboundInvite(null);
     if (
@@ -621,6 +667,7 @@ export function ScribbleGame({
       persist({
         mpPhase: existing.mpPhase === "idle" ? "playing" : existing.mpPhase,
         matchId: pendingInvite.matchId,
+        syncToken: tok,
         opponent: fromPeer,
         iAmInviter: false,
         state: existing.state,
@@ -635,30 +682,33 @@ export function ScribbleGame({
     persist({
       mpPhase: "playing",
       matchId: pendingInvite.matchId,
+      syncToken: tok,
       opponent: fromPeer,
       iAmInviter: false,
       state: fresh,
       inboundInvite: null,
     });
-    // MessageList may have already sent accept; a second accept is harmless.
-    void sendGameMsg(fromPeer.user_id, {
-      game: "scribble",
-      payload: { type: "accept", matchId: pendingInvite.matchId },
-    });
+    if (!pendingInvite.alreadyAccepted) {
+      void sendGameMsg(fromPeer.user_id, {
+        game: "scribble",
+        payload: { type: "accept", matchId: pendingInvite.matchId },
+      });
+    }
   }, [pendingInvite, peers, sendGameMsg, onPendingConsumed, persist]);
 
   // Inbound game_move
   useEffect(() => {
     dispatchRef.current = (fromId, msg) => {
-      if (msg.game !== "scribble") return;
+      if (msg.game !== "scribble") return false;
       const p = msg.payload as ScribbleMsg;
       const fromPeer = peers.find((x) => x.user_id === fromId);
-      if (!fromPeer) return;
+      if (!fromPeer) return true;
 
       if (p.type === "invite") {
-        if (mpPhaseRef.current !== "idle" && mpPhaseRef.current !== "done") return;
-        setInboundInvite({ from: fromPeer, matchId: p.matchId });
+        if (mpPhaseRef.current !== "idle" && mpPhaseRef.current !== "done") return true;
+        setInboundInvite({ from: fromPeer, matchId: p.matchId, syncToken: p.syncToken });
         setMatchId(p.matchId);
+        setSyncToken(p.syncToken || "");
         setOpponent(fromPeer);
         setIAmInviter(false);
         setMpPhase("invited");
@@ -667,16 +717,17 @@ export function ScribbleGame({
         persist({
           mpPhase: "invited",
           matchId: p.matchId,
+          syncToken: p.syncToken || "",
           opponent: fromPeer,
           iAmInviter: false,
           state: fresh,
-          inboundInvite: { from: fromPeer, matchId: p.matchId },
+          inboundInvite: { from: fromPeer, matchId: p.matchId, syncToken: p.syncToken },
         });
-        return;
+        return true;
       }
 
       if ("matchId" in p && p.matchId && matchIdRef.current && p.matchId !== matchIdRef.current) {
-        return;
+        return true;
       }
 
       if (p.type === "accept" && mpPhaseRef.current === "inviting") {
@@ -769,16 +820,27 @@ export function ScribbleGame({
           stopRoundRetry();
         }
       } else if (p.type === "round_query") {
-        if (
+        if (stateRef.current.phase === "lobby" && iAmInviter) {
+          void beginRound(1, myId);
+        } else if (
           stateRef.current.drawerId === myId &&
-          lastRoundStartRef.current &&
           stateRef.current.phase === "drawing"
         ) {
-          void sendMsg(lastRoundStartRef.current);
+          const msgToSend = lastRoundStartRef.current ?? {
+            type: "round_start" as const,
+            matchId: matchIdRef.current,
+            round: stateRef.current.round,
+            drawerId: myId,
+            timerSec: Math.max(
+              5,
+              Math.ceil(((stateRef.current.endsAt ?? Date.now()) - Date.now()) / 1000)
+            ),
+          };
+          void sendMsg(msgToSend);
         }
       } else if (p.type === "guess" && stateRef.current.drawerId === myId) {
         const word = stateRef.current.word;
-        if (stateRef.current.phase !== "drawing") return;
+        if (stateRef.current.phase !== "drawing") return true;
         if (guessMatches(word, p.text)) {
           setGuessLog((prev) => [
             ...prev,
@@ -886,15 +948,17 @@ export function ScribbleGame({
       } else if (p.type === "rematch") {
         setPeerLeft(false);
         const fresh = newScribbleState();
+        stateRef.current = fresh;
         setState(fresh);
         setMpPhase("playing");
+        setMpError("");
         setIAmInviter((v) => !v);
         clearCanvasLocal();
-        persist({ mpPhase: "playing", state: fresh, iAmInviter: !iAmInviter });
-        // Previous invitee becomes inviter for rematch drawer order — swap.
+        persist({ mpPhase: "playing", state: fresh, iAmInviter: !iAmInviter, mpError: "" });
         // The peer who sent rematch starts as drawer.
-        void beginRound(1, fromId);
+        void beginRound(1, fromId, fresh);
       }
+      return true;
     };
     return () => {
       dispatchRef.current = null;
@@ -910,13 +974,18 @@ export function ScribbleGame({
     sendMsg,
     onHistory,
     iAmInviter,
+    stopRoundRetry,
   ]);
 
-  // Ephemeral stroke sync inbound
+  // Ephemeral stroke sync inbound — bind to active match, opponent, current drawer, and sync token.
   useEffect(() => {
     strokeSyncRef.current = (fromId, payload) => {
+      if (mpPhaseRef.current !== "playing") return;
       if (!payload?.matchId || payload.matchId !== matchIdRef.current) return;
       if (fromId === myId) return;
+      if (!opponentRef.current || fromId !== opponentRef.current.user_id) return;
+      if (stateRef.current.phase !== "drawing" || stateRef.current.drawerId !== fromId) return;
+      if (syncTokenRef.current && payload.token !== syncTokenRef.current) return;
       canvasInboundRef.current?.(payload);
     };
     return () => {
@@ -926,8 +995,10 @@ export function ScribbleGame({
 
   function handleInvite(peer: Peer) {
     setPickerOpen(false);
-    const mid = `scribble-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const mid = `scribble-${randomHexToken(12)}`;
+    const tok = randomHexToken(16);
     setMatchId(mid);
+    setSyncToken(tok);
     setOpponent(peer);
     setIAmInviter(true);
     setMpPhase("inviting");
@@ -939,6 +1010,7 @@ export function ScribbleGame({
     persist({
       mpPhase: "inviting",
       matchId: mid,
+      syncToken: tok,
       opponent: peer,
       iAmInviter: true,
       state: fresh,
@@ -947,7 +1019,7 @@ export function ScribbleGame({
     });
     sendGameMsg(peer.user_id, {
       game: "scribble",
-      payload: { type: "invite", matchId: mid, fromName: myName },
+      payload: { type: "invite", matchId: mid, fromName: myName, syncToken: tok },
     }).catch(() => setMpError("Failed to send invite."));
   }
 
@@ -955,8 +1027,10 @@ export function ScribbleGame({
     if (!inboundInvite) return;
     const existing = getScribbleSession();
     const sameMatch = existing && existing.matchId === inboundInvite.matchId;
+    const tok = inboundInvite.syncToken || (sameMatch ? existing.syncToken : "") || "";
     setOpponent(inboundInvite.from);
     setMatchId(inboundInvite.matchId);
+    setSyncToken(tok);
     setIAmInviter(false);
     setMpPhase("playing");
     setInboundInvite(null);
@@ -970,6 +1044,7 @@ export function ScribbleGame({
       persist({
         mpPhase: "playing",
         matchId: inboundInvite.matchId,
+        syncToken: tok,
         opponent: inboundInvite.from,
         iAmInviter: false,
         state: existing.state,
@@ -982,6 +1057,7 @@ export function ScribbleGame({
       persist({
         mpPhase: "playing",
         matchId: inboundInvite.matchId,
+        syncToken: tok,
         opponent: inboundInvite.from,
         iAmInviter: false,
         state: fresh,
@@ -997,6 +1073,7 @@ export function ScribbleGame({
     setInboundInvite(null);
     setMpPhase("idle");
     setOpponent(null);
+    setSyncToken("");
     setScribbleSession(null);
   }
 
@@ -1011,6 +1088,7 @@ export function ScribbleGame({
     setOpponent(null);
     setInboundInvite(null);
     setMatchId("");
+    setSyncToken("");
     setState(newScribbleState());
     setMpError("");
     setScribbleSession(null);
@@ -1028,6 +1106,7 @@ export function ScribbleGame({
     setMpPhase("idle");
     setOpponent(null);
     setMatchId("");
+    setSyncToken("");
     setScribbleSession(null);
   }
 
@@ -1133,17 +1212,19 @@ export function ScribbleGame({
   async function rematch() {
     if (!opponent) return;
     const fresh = newScribbleState();
+    stateRef.current = fresh;
     setState(fresh);
     setGuessLog([]);
     setWaitingNextRound(false);
+    setMpError("");
     stopRoundRetry();
     setMpPhase("playing");
     setIAmInviter((v) => !v);
     clearCanvasLocal();
-    persist({ mpPhase: "playing", state: fresh });
+    persist({ mpPhase: "playing", state: fresh, iAmInviter: !iAmInviter, mpError: "" });
     await sendMsg({ type: "rematch", matchId });
     // Sender of rematch draws first.
-    void beginRound(1, myId);
+    void beginRound(1, myId, fresh);
   }
 
   return (
@@ -1155,7 +1236,7 @@ export function ScribbleGame({
         <Typography variant="h6" fontWeight={700} flex={1}>
           Scribble
         </Typography>
-        {mpPhase === "playing" && (
+        {(mpPhase === "playing" || mpPhase === "done") && (
           <Chip
             size="small"
             label={`${state.myScore} – ${state.theirScore}`}
@@ -1366,13 +1447,30 @@ export function ScribbleGame({
             )}
 
             {mpPhase === "done" && (
-              <Stack direction="row" spacing={1}>
-                {!peerLeft && (
-                  <Button variant="contained" onClick={() => void rematch()}>
-                    Rematch
-                  </Button>
-                )}
-                <Button onClick={() => void handleBack()}>Leave</Button>
+              <Stack spacing={1}>
+                <Alert
+                  severity={
+                    state.myScore > state.theirScore
+                      ? "success"
+                      : state.myScore < state.theirScore
+                        ? "error"
+                        : "info"
+                  }
+                >
+                  {state.myScore > state.theirScore
+                    ? `You win! (${state.myScore}–${state.theirScore})`
+                    : state.myScore < state.theirScore
+                      ? `${opponent?.display_name || "Opponent"} wins! (${state.myScore}–${state.theirScore})`
+                      : `Draw! (${state.myScore}–${state.theirScore})`}
+                </Alert>
+                <Stack direction="row" spacing={1}>
+                  {!peerLeft && (
+                    <Button variant="contained" onClick={() => void rematch()}>
+                      Rematch
+                    </Button>
+                  )}
+                  <Button onClick={() => void handleBack()}>Leave</Button>
+                </Stack>
               </Stack>
             )}
           </Box>
@@ -1494,7 +1592,7 @@ export function ScribbleGame({
 
       <PeerPicker
         open={pickerOpen}
-        peers={peers}
+        peers={peers.filter((p) => p.user_id !== myId && p.online && peerHasLanIp(p))}
         onPick={handleInvite}
         onClose={() => setPickerOpen(false)}
       />

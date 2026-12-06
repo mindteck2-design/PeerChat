@@ -135,9 +135,10 @@ pub fn spawn_listener(
         };
         let acceptor = tokio_rustls::TlsAcceptor::from(cfg);
         loop {
-            let Ok((tcp, _)) = listener.accept().await else {
+            let Ok((tcp, peer_addr)) = listener.accept().await else {
                 continue;
             };
+            let remote_ip = peer_addr.ip().to_string();
             let acceptor = acceptor.clone();
             let db = db.clone();
             let my_id = my_id.clone();
@@ -159,7 +160,7 @@ pub fn spawn_listener(
                         Err(_) => break,
                     };
                     let req = String::from_utf8_lossy(&req_bytes);
-                    match handle_http(&req, &db, &my_id, &app) {
+                    match handle_http(&req, &db, &my_id, &app, &remote_ip) {
                         HttpAction::Json { response, notify } => {
                             if tls.write_all(response.as_bytes()).await.is_err() {
                                 break;
@@ -341,7 +342,17 @@ fn http_ok(response: String, notify: Option<Value>) -> HttpAction {
 }
 
 /// Returns JSON response or a binary file-stream handoff.
-fn handle_http(req: &str, db: &SharedDb, my_id: &str, app: &AppHandle) -> HttpAction {
+fn normalize_ip(ip: &str) -> &str {
+    ip.trim().strip_prefix("::ffff:").unwrap_or_else(|| ip.trim())
+}
+
+fn handle_http(
+    req: &str,
+    db: &SharedDb,
+    my_id: &str,
+    app: &AppHandle,
+    remote_ip: &str,
+) -> HttpAction {
     let mut lines = req.split("\r\n");
     let first = lines.next().unwrap_or("");
     let parts: Vec<&str> = first.split_whitespace().collect();
@@ -412,14 +423,16 @@ fn handle_http(req: &str, db: &SharedDb, my_id: &str, app: &AppHandle) -> HttpAc
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
                 let sender_id = msg.get("sender_id").and_then(|v| v.as_str()).unwrap_or("");
-                // Known peers: verify Ed25519. Soft-fail (warn only) so profile/store key
-                // drift cannot freeze chat while typing still works over /v1/typing.
+                // Known peers: enforce Ed25519 signature verification (checks active + pending keys;
+                // skips unknown TOFU senders and unsigned legacy control frames).
                 if let Err(e) = enforce_inbound_message_signature(&conn, msg) {
                     let ts = chrono::Utc::now().to_rfc3339();
                     let _ = std::io::Write::write_fmt(
                         &mut std::io::stderr(),
-                        format_args!("[{ts}] [WARN] PeerChat inbound signature: {e}\n"),
+                        format_args!("[{ts}] [WARN] PeerChat inbound signature rejected: {e}\n"),
                     );
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return http_ok(http_json(403, json!({"error":"invalid signature"})), None);
                 }
                 let is_group = payload.get("wrapped_group_key").is_some()
                     || payload.get("group_event").is_some()
@@ -1139,18 +1152,43 @@ fn handle_http(req: &str, db: &SharedDb, my_id: &str, app: &AppHandle) -> HttpAc
             http_ok(http_json(200, json!({"ok": true})), None)
         }
         ("POST", "/v1/game-sync") => {
+            const MAX_GAME_SYNC_BODY: usize = 32 * 1024;
+            const MAX_GAME_SYNC_POINTS: usize = 256;
+            if body.len() > MAX_GAME_SYNC_BODY {
+                return http_ok(http_json(413, json!({"error":"game-sync payload too large"})), None);
+            }
             let Ok(payload) = serde_json::from_str::<Value>(body) else {
                 return http_ok(http_json(400, json!({"error":"bad json"})), None);
             };
+            let op = payload.get("op").and_then(|v| v.as_str()).unwrap_or("");
+            if !matches!(op, "stroke" | "undo" | "clear") {
+                return http_ok(http_json(400, json!({"error":"invalid op"})), None);
+            }
+            if let Some(pts) = payload.get("points") {
+                let Some(arr) = pts.as_array() else {
+                    return http_ok(http_json(400, json!({"error":"invalid points"})), None);
+                };
+                if arr.len() > MAX_GAME_SYNC_POINTS {
+                    return http_ok(http_json(400, json!({"error":"too many points"})), None);
+                }
+            }
             let from = payload
                 .get("user_id")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let blocked = {
+            let peer_ip_norm = normalize_ip(remote_ip);
+            let allowed = {
                 let conn = db.lock();
-                !from.is_empty() && db::peer_blocked(&conn, from).unwrap_or(false)
+                if from.is_empty() || db::peer_blocked(&conn, from).unwrap_or(false) {
+                    false
+                } else if let Ok(Some(peer)) = db::get_peer(&conn, from) {
+                    let known_ip = peer["last_ip"].as_str().unwrap_or("");
+                    !known_ip.is_empty() && normalize_ip(known_ip) == peer_ip_norm
+                } else {
+                    false
+                }
             };
-            if !blocked {
+            if allowed {
                 let _ = app.emit("peer-game-sync", payload);
             }
             http_ok(http_json(200, json!({"ok": true})), None)

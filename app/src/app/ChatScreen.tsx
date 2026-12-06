@@ -629,6 +629,8 @@ export function ChatScreen({
   const gameStrokeSyncRef = useRef<ScribbleStrokeDispatchFn | null>(null);
   /** Avoid re-applying the same encrypted game_move on every inbox tick. */
   const appliedGameMsgIdsRef = useRef<Set<string>>(new Set());
+  /** Serialize async game_move inbox decryption so rapid bursts never double-dispatch. */
+  const gameInboxQueueRef = useRef<Promise<void>>(Promise.resolve());
   /** Ignore historical finished-match rows from before this session on first inbox tick. */
   const gameSessionStartedAtRef = useRef<string>(new Date().toISOString());
   /** Track matchIds we already auto-replied resign to (ghost rematch / round_start). */
@@ -1095,145 +1097,150 @@ export function ChatScreen({
         // Decrypt game_move and apply the full chronological stream (not one-of-each).
         // Scribble round_start/guess/timeout must not be dropped or rounds never start.
         if (kind === "game_move") {
-          try {
-            const page = await peerApi.listMessages(cid, { limit: MESSAGE_PAGE_SIZE });
-            const msgs = page.messages;
-            const gameRows = msgs.filter((m) => m.kind === "game_move" && m.sender_id === fromId);
-            if (!gameRows.length) return;
-            const peerList = await peerApi.listPeers();
-            const peer = peerList.find((x) => x.user_id === fromId);
-            if (!peer) return;
-            const INTERESTING = new Set([
-              "move",
-              "reveal",
-              "commit",
-              "accept",
-              "invite",
-              "cancel",
-              "decline",
-              "resign",
-              "rematch",
-              "result",
-              "round_start",
-              "hint",
-              "word_skip",
-              "guess",
-              "wrong",
-              "correct",
-              "timeout",
-              "clear",
-              "round_ack",
-              "round_query",
-            ]);
-            type ParsedRow = { id: string; msg: GameMsg; sortAt: string };
-            const parsed: ParsedRow[] = [];
-            // Newest page is ASC; take a wider tail so burst moves / round_start survive.
-            for (const row of gameRows.slice(-24)) {
-              if (appliedGameMsgIdsRef.current.has(row.id)) continue;
+          gameInboxQueueRef.current = gameInboxQueueRef.current
+            .then(async () => {
               try {
-                const senderPub =
-                  row.sender_id === profile.id
-                    ? exportPublic(identity).ed25519_public
-                    : peer.ed25519_public;
-                const plaintext = await decryptMessage(
-                  { ...row, wrapped_keys: row.wrapped_keys || {} },
-                  profile.id,
-                  identity,
-                  senderPub
-                );
-                const msg = JSON.parse(plaintext) as GameMsg;
-                const t = (msg.payload as { type?: string })?.type;
-                if (!t || !INTERESTING.has(t)) continue;
-                parsed.push({
-                  id: row.id,
-                  msg,
-                  sortAt: row.sort_at || row.created_at,
-                });
-              } catch {
-                /* skip undecryptable */
-              }
-            }
-            if (!parsed.length) return;
-            parsed.sort(
-              (a, b) =>
-                a.sortAt.localeCompare(b.sortAt) || a.id.localeCompare(b.id)
-            );
-            const newestMatchId = matchIdOf(parsed[parsed.length - 1]!.msg);
-            const sessionStart = gameSessionStartedAtRef.current;
-            const GAME_LABELS: Record<GameMsg["game"], string> = {
-              ttt: "Tic-Tac-Toe",
-              rps: "Rock Paper Scissors",
-              dab: "Dots and Boxes",
-              scribble: "Scribble",
-            };
-            let inviteNotify: { game: GameMsg["game"]; peerName: string } | null = null;
-            // UI handles only the currently active game; anything else falls back to session store.
-            for (const { id, msg, sortAt } of parsed) {
-              appliedGameMsgIdsRef.current.add(id);
-              // On first inbox tick after restart, skip older rows from unrelated past matches.
-              const rowMatchId = matchIdOf(msg);
-              if (
-                sortAt < sessionStart &&
-                newestMatchId &&
-                rowMatchId &&
-                rowMatchId !== newestMatchId
-              ) {
-                continue;
-              }
-              const msgType = (msg.payload as { type?: string })?.type;
-              if (isFresh && msgType === "invite") {
-                inviteNotify = { game: msg.game, peerName: peer.display_name };
-              }
-              const handled = gameDispatchRef.current?.(fromId, msg);
-              if (handled !== true) {
-                // If peer clicked Rematch or retried round_start after we already left,
-                // reply resign once so they exit immediately instead of retrying for 60s.
-                if (
-                  (msgType === "rematch" || msgType === "round_start") &&
-                  rowMatchId &&
-                  !hasMatchSession(msg.game, rowMatchId)
-                ) {
-                  if (!ghostResignSentRef.current.has(rowMatchId)) {
-                    ghostResignSentRef.current.add(rowMatchId);
-                    void sendGameMsgRef.current?.(fromId, {
-                      game: msg.game,
-                      payload: { type: "resign", matchId: rowMatchId },
+                const page = await peerApi.listMessages(cid, { limit: MESSAGE_PAGE_SIZE });
+                const msgs = page.messages;
+                const gameRows = msgs.filter((m) => m.kind === "game_move" && m.sender_id === fromId);
+                if (!gameRows.length) return;
+                const peerList = await peerApi.listPeers();
+                const peer = peerList.find((x) => x.user_id === fromId);
+                if (!peer) return;
+                const INTERESTING = new Set([
+                  "move",
+                  "reveal",
+                  "commit",
+                  "accept",
+                  "invite",
+                  "cancel",
+                  "decline",
+                  "resign",
+                  "rematch",
+                  "result",
+                  "round_start",
+                  "hint",
+                  "word_skip",
+                  "guess",
+                  "wrong",
+                  "correct",
+                  "timeout",
+                  "clear",
+                  "round_ack",
+                  "round_query",
+                ]);
+                type ParsedRow = { id: string; msg: GameMsg; sortAt: string };
+                const parsed: ParsedRow[] = [];
+                // Newest page is ASC; take a wider tail so burst moves / round_start survive.
+                for (const row of gameRows.slice(-24)) {
+                  if (appliedGameMsgIdsRef.current.has(row.id)) continue;
+                  try {
+                    const senderPub =
+                      row.sender_id === profile.id
+                        ? exportPublic(identity).ed25519_public
+                        : peer.ed25519_public;
+                    const plaintext = await decryptMessage(
+                      { ...row, wrapped_keys: row.wrapped_keys || {} },
+                      profile.id,
+                      identity,
+                      senderPub
+                    );
+                    const msg = JSON.parse(plaintext) as GameMsg;
+                    const t = (msg.payload as { type?: string })?.type;
+                    if (!t || !INTERESTING.has(t)) continue;
+                    parsed.push({
+                      id: row.id,
+                      msg,
+                      sortAt: row.sort_at || row.created_at,
                     });
+                  } catch {
+                    /* skip undecryptable */
                   }
-                  continue;
                 }
-                applyInboundToSession(fromId, msg, peerList, profile.id);
-              }
-            }
+                if (!parsed.length) return;
+                parsed.sort(
+                  (a, b) =>
+                    a.sortAt.localeCompare(b.sortAt) || a.id.localeCompare(b.id)
+                );
+                const newestMatchId = matchIdOf(parsed[parsed.length - 1]!.msg);
+                const sessionStart = gameSessionStartedAtRef.current;
+                const GAME_LABELS: Record<GameMsg["game"], string> = {
+                  ttt: "Tic-Tac-Toe",
+                  rps: "Rock Paper Scissors",
+                  dab: "Dots and Boxes",
+                  scribble: "Scribble",
+                };
+                let inviteNotify: { game: GameMsg["game"]; peerName: string } | null = null;
+                // UI handles only the currently active game; anything else falls back to session store.
+                for (const { id, msg, sortAt } of parsed) {
+                  if (appliedGameMsgIdsRef.current.has(id)) continue;
+                  appliedGameMsgIdsRef.current.add(id);
+                  // On first inbox tick after restart, skip older rows from unrelated past matches.
+                  const rowMatchId = matchIdOf(msg);
+                  if (
+                    sortAt < sessionStart &&
+                    newestMatchId &&
+                    rowMatchId &&
+                    rowMatchId !== newestMatchId
+                  ) {
+                    continue;
+                  }
+                  const msgType = (msg.payload as { type?: string })?.type;
+                  if (isFresh && msgType === "invite") {
+                    inviteNotify = { game: msg.game, peerName: peer.display_name };
+                  }
+                  const handled = gameDispatchRef.current?.(fromId, msg) === true;
+                  if (!handled) {
+                    // If peer clicked Rematch or retried round_start after we already left,
+                    // reply resign once so they exit immediately instead of retrying for 60s.
+                    if (
+                      (msgType === "rematch" || msgType === "round_start") &&
+                      rowMatchId &&
+                      !hasMatchSession(msg.game, rowMatchId)
+                    ) {
+                      if (!ghostResignSentRef.current.has(rowMatchId)) {
+                        ghostResignSentRef.current.add(rowMatchId);
+                        void sendGameMsgRef.current?.(fromId, {
+                          game: msg.game,
+                          payload: { type: "resign", matchId: rowMatchId },
+                        });
+                      }
+                      continue;
+                    }
+                    applyInboundToSession(fromId, msg, peerList, profile.id);
+                  }
+                }
 
-            // Notify + chime ONLY on fresh game invites (never on moves/retries/acks).
-            if (inviteNotify) {
-              const title = "Game invite";
-              const body = `${inviteNotify.peerName} invited you to ${GAME_LABELS[inviteNotify.game]}`;
-              setStatus(body);
-              try {
-                const isMuted = convsRef.current.find((c) => c.id === cid)?.muted;
-                if (!isMuted) {
-                  const soundPref = await peerApi
-                    .getAppSetting("notification_sound")
-                    .catch(() => "chime");
-                  playNotificationSoundFromPref(soundPref);
+                // Notify + chime ONLY on fresh game invites (never on moves/retries/acks).
+                if (inviteNotify) {
+                  const title = "Game invite";
+                  const body = `${inviteNotify.peerName} invited you to ${GAME_LABELS[inviteNotify.game]}`;
+                  setStatus(body);
+                  try {
+                    const isMuted = convsRef.current.find((c) => c.id === cid)?.muted;
+                    if (!isMuted) {
+                      const soundPref = await peerApi
+                        .getAppSetting("notification_sound")
+                        .catch(() => "chime");
+                      playNotificationSoundFromPref(soundPref);
+                    }
+                  } catch {
+                    /* ignore sound errors */
+                  }
+                  try {
+                    const granted = await isPermissionGranted();
+                    if (granted) {
+                      sendNotification({ title, body });
+                    }
+                  } catch {
+                    /* ignore OS toast errors */
+                  }
                 }
               } catch {
-                /* ignore sound errors */
+                /* ignore malformed game messages */
               }
-              try {
-                const granted = await isPermissionGranted();
-                if (granted) {
-                  sendNotification({ title, body });
-                }
-              } catch {
-                /* ignore OS toast errors */
-              }
-            }
-          } catch {
-            /* ignore malformed game messages */
-          }
+            })
+            .catch(() => {});
           return;
         }
 

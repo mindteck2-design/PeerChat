@@ -1180,13 +1180,19 @@ pub fn begin_file_receive(app: AppHandle, state: State<AppState>, file_id: Strin
         .app_data_dir()
         .map_err(|e| e.to_string())?
         .join("incoming");
+    crate::util::ensure_transfer_purpose_marker(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
     ensure_disk_space(&tmp_dir, size_bytes)?;
     let download_dir = resolve_download_dir(&app, &state)?;
     if !paths_same_volume(&tmp_dir, &download_dir) {
         ensure_disk_space(&download_dir, size_bytes)?;
     }
-    let temp = tmp_dir.join(format!("{file_id}.part"));
+    // Prefer branded extension (AV/SOC clarity). Clear leftover legacy `.part` if present.
+    let legacy = tmp_dir.join(format!("{file_id}.part"));
+    if legacy.exists() {
+        let _ = std::fs::remove_file(&legacy);
+    }
+    let temp = tmp_dir.join(format!("{file_id}.peerchat-download"));
     if temp.exists() {
         let _ = std::fs::remove_file(&temp);
     }
@@ -1782,7 +1788,10 @@ pub fn discard_file_receive(state: State<AppState>, file_id: String) -> Result<(
     if let Ok(Some((_, temp))) = db::get_receive_progress(&conn, &file_id) {
         if let Some(temp) = temp {
             let path = PathBuf::from(temp);
-            if path.file_name().and_then(|s| s.to_str()) == Some(&format!("{file_id}.part")) {
+            let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let is_our_partial = fname == format!("{file_id}.peerchat-download")
+                || fname == format!("{file_id}.part");
+            if is_our_partial {
                 let _ = std::fs::remove_file(&path);
             } else if path.is_dir() && path.join(".pcdir-partial").is_file() {
                 let _ = std::fs::remove_dir_all(&path);

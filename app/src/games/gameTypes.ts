@@ -21,7 +21,10 @@ export type PendingGameInvite = {
   format?: MatchFormat;
   rows?: number;
   cols?: number;
+  syncToken?: string;
   openOnly?: boolean;
+  /** True when the caller (e.g. chat invite card) already sent the accept message. */
+  alreadyAccepted?: boolean;
 };
 
 export type GameReplayEntry = {

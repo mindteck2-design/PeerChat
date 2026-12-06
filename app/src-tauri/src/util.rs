@@ -360,6 +360,33 @@ pub(crate) fn sha256_file(path: &std::path::Path) -> Result<String, String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
+/// Analyst-facing marker so AppData transfer dirs are not mistaken for ransomware scratch space.
+const TRANSFER_PURPOSE_TXT: &str = "\
+PeerChat transfer workspace (not ransomware)\r\n\
+\r\n\
+This folder holds PeerChat end-to-end file-transfer data only:\r\n\
+  staging\\  — encrypted outbound chunks for LAN peers (AES-256-GCM)\r\n\
+  incoming\\ — partial downloads (*.peerchat-download) before finalize\r\n\
+\r\n\
+Ciphertext is written here for transit privacy. PeerChat never encrypts your\r\n\
+Documents/Desktop in place, never renames your originals, and never demands payment.\r\n\
+Source files you attach are read-only copied into staging; they are not overwritten.\r\n\
+\r\n\
+See SECURITY.md in the PeerChat distribution for SOC allowlist notes.\r\n\
+";
+
+/// Ensure `PURPOSE.txt` exists under a transfer root (`staging` or `incoming`).
+pub(crate) fn ensure_transfer_purpose_marker(transfer_root: &Path) {
+    if std::fs::create_dir_all(transfer_root).is_err() {
+        return;
+    }
+    let marker = transfer_root.join("PURPOSE.txt");
+    if marker.is_file() {
+        return;
+    }
+    let _ = std::fs::write(&marker, TRANSFER_PURPOSE_TXT);
+}
+
 pub(crate) fn resolve_staging_dir(app: &AppHandle, file_id: &str) -> Result<PathBuf, String> {
     if file_id.is_empty()
         || file_id.contains("..")
@@ -368,13 +395,13 @@ pub(crate) fn resolve_staging_dir(app: &AppHandle, file_id: &str) -> Result<Path
     {
         return Err("invalid file id".into());
     }
-    let base = app
+    let staging_root = app
         .path()
         .app_data_dir()
         .map_err(|e| e.to_string())?
-        .join("staging")
-        .join(file_id);
-    Ok(base)
+        .join("staging");
+    ensure_transfer_purpose_marker(&staging_root);
+    Ok(staging_root.join(file_id))
 }
 
 pub(crate) fn from_peer_json(profile: &Value, fingerprint: &str) -> Value {

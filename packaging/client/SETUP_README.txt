@@ -3,7 +3,8 @@ PeerChat — install / update (Windows)
 
 Quick install (recommended)
 ---------------------------
-1. Keep this whole folder together (do not move only the .exe).
+1. Keep this whole folder together (do not move only the .exe or
+   Configure-PeerChat-Firewall.ps1 — the installer copies both).
 2. Double-click  Install-PeerChat.bat
 3. Follow the prompts.
 4. Start PeerChat from the Start Menu or Desktop shortcut.
@@ -41,13 +42,15 @@ Most Windows 10/11 PCs already have it.
 
 Firewall / LAN chat
 -------------------
-Install-PeerChat.bat tries to allow PeerChat through Windows Firewall quietly
-(inbound and outbound TCP 9876–9899 + UDP 41234, for PeerChat.exe). If Windows
-needs permission, you get one UAC prompt — click Yes so peers can deliver
-messages. The helper window stays hidden (no cascading black consoles).
+Install-PeerChat.bat runs Configure-PeerChat-Firewall.ps1 (shipped in this
+folder) to allow PeerChat through Windows Firewall on domain + private
+profiles only (TCP 9876–9899 + UDP 41234). If Windows needs permission, you
+get one UAC prompt — click Yes so peers can deliver messages. No temporary
+scripts are written under %TEMP%.
 
 PeerChat itself never elevates on startup. If LAN receive still fails after
 install, open Settings → Network → Allow LAN through Firewall (one consent).
+Corporate IT may prefer GPO/Intune rules instead — see SECURITY.md.
 
 If people don't appear under People → refresh:
 - Both PCs must be on the same LAN / VLAN with PeerChat running.

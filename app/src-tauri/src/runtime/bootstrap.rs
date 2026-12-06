@@ -426,6 +426,10 @@ fn peerchat_ports_inbound_ok(netsh_verbose: &str) -> bool {
     enabled && has_udp && has_tcp
 }
 
+/// Corp/home LAN only — never open PeerChat on the Windows "public" profile.
+#[cfg(windows)]
+const FIREWALL_PROFILES: &str = "domain,private";
+
 #[cfg(windows)]
 fn apply_firewall_rules_silent(exe_str: &str) -> bool {
     let _ = std::process::Command::new("netsh")
@@ -451,7 +455,7 @@ fn apply_firewall_rules_silent(exe_str: &str) -> bool {
                     "action=allow",
                     &format!("program={exe_str}"),
                     &format!("protocol={proto}"),
-                    "profile=any",
+                    &format!("profile={FIREWALL_PROFILES}"),
                     "enable=yes",
                 ])
                 .creation_flags(0x08000000)
@@ -471,7 +475,7 @@ fn apply_firewall_rules_silent(exe_str: &str) -> bool {
             "action=allow",
             "protocol=TCP",
             "localport=9876-9899",
-            "profile=any",
+            "profile=domain,private",
             "enable=yes",
         ],
         [
@@ -484,7 +488,7 @@ fn apply_firewall_rules_silent(exe_str: &str) -> bool {
             "action=allow",
             "protocol=UDP",
             "localport=41234",
-            "profile=any",
+            "profile=domain,private",
             "enable=yes",
         ],
         [
@@ -497,7 +501,7 @@ fn apply_firewall_rules_silent(exe_str: &str) -> bool {
             "action=allow",
             "protocol=TCP",
             "remoteport=9876-9899",
-            "profile=any",
+            "profile=domain,private",
             "enable=yes",
         ],
         [
@@ -510,7 +514,7 @@ fn apply_firewall_rules_silent(exe_str: &str) -> bool {
             "action=allow",
             "protocol=UDP",
             "remoteport=41234",
-            "profile=any",
+            "profile=domain,private",
             "enable=yes",
         ],
     ];
@@ -524,40 +528,43 @@ fn apply_firewall_rules_silent(exe_str: &str) -> bool {
     ok && firewall_rules_sufficient(exe_str)
 }
 
+/// Installed next to PeerChat.exe (or under resources/) — never generated into %TEMP%.
+#[cfg(windows)]
+fn find_firewall_configure_script(exe: &std::path::Path) -> Option<std::path::PathBuf> {
+    let dir = exe.parent()?;
+    let name = "Configure-PeerChat-Firewall.ps1";
+    for candidate in [
+        dir.join(name),
+        dir.join("resources").join(name),
+        // Dev / portable: setup pack beside the release binary.
+        dir.join("..")
+            .join("..")
+            .join("..")
+            .join("..")
+            .join("packaging")
+            .join("client")
+            .join(name),
+    ] {
+        if candidate.is_file() {
+            return candidate.canonicalize().ok().or(Some(candidate));
+        }
+    }
+    None
+}
+
 /// One Windows UAC consent prompt — user must Approve (Settings only).
-/// Writes a temp `.ps1` and elevates with `-File` (nested `-Command` quoting was unreliable).
+/// Elevates the shipped `Configure-PeerChat-Firewall.ps1` (no TEMP script write).
 #[cfg(windows)]
 fn apply_firewall_rules_elevated(exe_str: &str) -> bool {
-    let exe_ps = exe_str.replace('\'', "''");
-    let script = format!(
-        r#"$ErrorActionPreference = 'Stop'
-function HNetsh([string[]]$a) {{
-  $p = Start-Process -FilePath netsh.exe -ArgumentList $a -WindowStyle Hidden -Wait -PassThru
-  if (-not $p -or $p.ExitCode -ne 0) {{ throw ("netsh failed: " + ($a -join ' ')) }}
-}}
-HNetsh @('advfirewall','firewall','delete','rule','name=PeerChat LAN')
-HNetsh @('advfirewall','firewall','delete','rule','name=PeerChat Ports')
-HNetsh @('advfirewall','firewall','add','rule','name=PeerChat LAN','dir=in','action=allow','program={exe_ps}','protocol=TCP','profile=any','enable=yes')
-HNetsh @('advfirewall','firewall','add','rule','name=PeerChat LAN','dir=in','action=allow','program={exe_ps}','protocol=UDP','profile=any','enable=yes')
-HNetsh @('advfirewall','firewall','add','rule','name=PeerChat LAN','dir=out','action=allow','program={exe_ps}','protocol=TCP','profile=any','enable=yes')
-HNetsh @('advfirewall','firewall','add','rule','name=PeerChat LAN','dir=out','action=allow','program={exe_ps}','protocol=UDP','profile=any','enable=yes')
-HNetsh @('advfirewall','firewall','add','rule','name=PeerChat Ports','dir=in','action=allow','protocol=TCP','localport=9876-9899','profile=any','enable=yes')
-HNetsh @('advfirewall','firewall','add','rule','name=PeerChat Ports','dir=in','action=allow','protocol=UDP','localport=41234','profile=any','enable=yes')
-HNetsh @('advfirewall','firewall','add','rule','name=PeerChat Ports','dir=out','action=allow','protocol=TCP','remoteport=9876-9899','profile=any','enable=yes')
-HNetsh @('advfirewall','firewall','add','rule','name=PeerChat Ports','dir=out','action=allow','protocol=UDP','remoteport=41234','profile=any','enable=yes')
-"#
-    );
-    let script_path = std::env::temp_dir().join(format!(
-        "peerchat-fw-{}.ps1",
-        std::process::id()
-    ));
-    if std::fs::write(&script_path, script.as_bytes()).is_err() {
+    let exe_path = std::path::Path::new(exe_str);
+    let Some(script_path) = find_firewall_configure_script(exe_path) else {
         return false;
-    }
+    };
     let script_arg = powershell_single_quote(&script_path.to_string_lossy());
+    let exe_arg = powershell_single_quote(exe_str);
     let elevate_cmd = format!(
         "$p = Start-Process -FilePath powershell -Verb RunAs -Wait -WindowStyle Hidden -PassThru \
-         -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',{script_arg}); \
+         -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',{script_arg},'-ExePath',{exe_arg},'-Quiet'); \
          if ($null -eq $p) {{ exit 1 }}; exit $p.ExitCode"
     );
     let out = std::process::Command::new("powershell")
@@ -572,7 +579,6 @@ HNetsh @('advfirewall','firewall','add','rule','name=PeerChat Ports','dir=out','
         ])
         .creation_flags(0x08000000)
         .output();
-    let _ = std::fs::remove_file(&script_path);
     matches!(out, Ok(ref o) if o.status.success()) && firewall_rules_sufficient(exe_str)
 }
 
