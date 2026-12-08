@@ -7,14 +7,14 @@ import {
   type SetStateAction,
 } from "react";
 import {
-  decryptFilename,
   decryptMessage,
   exportPublic,
-  unwrapContentKey,
+  resolveStoredFilename,
   type Identity,
 } from "../../crypto";
 import { peerApi, type Conversation, type Message, type Profile } from "../../peer";
 import { appLog } from "../../shared/appLog";
+import { normalizeTransferDisplayName } from "../../shared/format";
 import { messageAttachmentIds } from "../../shared/messageMeta";
 
 /** Persistent in-memory plaintext cache across renders & conversation toggles */
@@ -505,10 +505,18 @@ export function useMessageDecrypt(opts: {
         const clearPaths: string[] = [];
         for (const file of files) {
           const fid = file.id;
-          if (file.wrapped_keys && file.filename_nonce && file.enc_filename && !fileNames[fid]) {
+          if (file.enc_filename && !fileNames[fid]) {
             try {
-              const key = unwrapContentKey(file.wrapped_keys, profile.id, identity);
-              nextNames[fid] = decryptFilename(key, file.filename_nonce, file.enc_filename);
+              nextNames[fid] = normalizeTransferDisplayName(
+                resolveStoredFilename(
+                  file.file_crypto_v,
+                  file.enc_filename,
+                  file.filename_nonce || "",
+                  file.wrapped_keys || {},
+                  profile.id,
+                  identity
+                )
+              );
             } catch (err) {
               console.error("filename", fid, err);
             }

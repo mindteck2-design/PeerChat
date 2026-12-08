@@ -8,7 +8,6 @@ use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter};
 use serde_json::json;
 use crate::util::{PLAIN_CHUNK_BYTES, MAX_CHUNK_BYTES, explain_io};
-use crate::peer_http;
 
 #[derive(Debug, Serialize, Clone)]
 pub struct FolderMeta {
@@ -152,17 +151,13 @@ impl<'a> StreamingChunkWriter<'a> {
         self.hasher.update(chunk_slice);
         self.total_plain_bytes += take_len as u64;
 
-        let (nonce_b64, ciphertext) = peer_http::encrypt_file_chunk(
-            &self.content_key,
-            chunk_slice,
-            Some(self.chunk_index),
-        ).map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
-
-        if ciphertext.len() > MAX_CHUNK_BYTES {
+        // Plaintext staging (corp LAN). content_key retained for API shape only.
+        let _ = &self.content_key;
+        if chunk_slice.len() > MAX_CHUNK_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::Other,
                 format!(
-                    "encrypted chunk exceeds {}",
+                    "chunk exceeds {}",
                     crate::util::format_bytes(MAX_CHUNK_BYTES as u64)
                 ),
             ));
@@ -170,11 +165,11 @@ impl<'a> StreamingChunkWriter<'a> {
 
         std::fs::write(
             self.staging_dir.join(format!("{}.chunk", self.chunk_index)),
-            &ciphertext,
+            chunk_slice,
         )?;
         std::fs::write(
             self.staging_dir.join(format!("{}.nonce", self.chunk_index)),
-            nonce_b64.as_bytes(),
+            b"plain",
         )?;
 
         self.chunk_index += 1;

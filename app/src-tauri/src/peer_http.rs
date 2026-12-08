@@ -1811,16 +1811,22 @@ where
         if clen > 16 * 1024 * 1024 {
             return Err("stream chunk too large".into());
         }
-        let cipher = session.read_exact(clen).await?;
+        let payload = session.read_exact(clen).await?;
         if index != next {
             return Err(format!("stream out of order: expected {next}, got {index}"));
         }
-        let chunk_idx = if file_crypto_v >= 2 {
-            Some(index)
+        let plain = if file_crypto_v >= crate::util::FILE_CRYPTO_PLAIN {
+            // file_crypto_v 3+: payload is plaintext (nonce marker "plain").
+            let _ = (&nonce_b64, content_key);
+            payload
         } else {
-            None
+            let chunk_idx = if file_crypto_v >= 2 {
+                Some(index)
+            } else {
+                None
+            };
+            decrypt_file_chunk(content_key, &nonce_b64, &payload, chunk_idx)?
         };
-        let plain = decrypt_file_chunk(content_key, &nonce_b64, &cipher, chunk_idx)?;
         on_plain(&plain)?;
         next = index + 1;
         // Persist resume cursor less often — DB lock every chunk was a LAN bottleneck.

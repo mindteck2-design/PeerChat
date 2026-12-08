@@ -304,7 +304,7 @@ export const peerApi = {
       wrappedKeys: body.wrappedKeys,
       originalPath: body.originalPath ?? null,
       contentSha256: body.contentSha256 ?? null,
-      fileCryptoV: body.fileCryptoV ?? 2,
+      fileCryptoV: body.fileCryptoV ?? 3,
     }),
   writeFileChunk: (fileId: string, index: number, dataB64: string, nonce: string) =>
     inv<void>("write_file_chunk", { fileId, index, dataB64, nonce }),

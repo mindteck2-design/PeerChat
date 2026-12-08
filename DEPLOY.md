@@ -14,4 +14,4 @@ Peers must be on the same **corporate LAN/VPN** (not guest Wi‑Fi). Keep the ap
 4. Distribute the setup folder / installer from a **trusted channel** only (see [SECURITY.md](SECURITY.md)). Windows builds are unsigned — SmartScreen may warn until a code-signing cert is configured.
 5. End users: run `Install-PeerChat.bat` (or install the `.deb`). Re-run from a newer pack to update; chat history is kept.
 
-**SOC / AV:** E2E file staging can look like ransomware to behavioral scanners. Give firewall/AV teams the allowlist section in [SECURITY.md](SECURITY.md) (ports, AppData `staging` / `incoming`, shipped `Configure-PeerChat-Firewall.ps1`). Prefer GPO/Intune firewall rules; the installer helper uses **domain + private** profiles only.
+**SOC / AV:** File transfer uses **plaintext staging** + peer TLS (no AES-to-disk on new sends) to avoid ransomware false positives. Give firewall/AV teams the allowlist section in [SECURITY.md](SECURITY.md) (ports, AppData `staging` / `incoming`, shipped `Configure-PeerChat-Firewall.ps1`). Prefer GPO/Intune firewall rules; the installer helper uses **domain + private** profiles only.

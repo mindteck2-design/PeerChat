@@ -2,20 +2,20 @@
 
 ## Threat model
 
-- Compromised peer / stolen SQLite must not reveal **other users’** plaintext without keys.
-- LAN attacker must not read/forge chats without breaking TLS pin + E2E.
+- Compromised peer / stolen SQLite must not reveal **other users’** plaintext without keys (messages remain E2E).
+- LAN attacker must not read/forge chats without breaking TLS pin + message E2E.
 - No central admin dump of all messages (there is no central DB).
 
 Corporate LAN / firewall deployments treat the main risks as: bad installers, rubber-stamped Trust, and machines off the internal network (guest Wi‑Fi). Internet-facing exposure is out of scope when the app stays on corp VLAN/VPN.
 
 ## Controls
 
-- [x] X25519 wraps + Ed25519 signatures + AES-256-GCM (client crypto)
-- [x] Per-peer TLS TOFU (SHA-256 fingerprint pin)
+- [x] X25519 wraps + Ed25519 signatures + AES-256-GCM (**messages** / group keys)
+- [x] Per-peer TLS TOFU (SHA-256 fingerprint pin) — encrypts all peer HTTP including file bytes in transit
 - [x] Inbound `/v1/deliver` rejects signed messages that fail Ed25519 against known peer keys (active or pending)
 - [x] Identity private keys in Tauri store (not uploaded)
-- [x] File chunks staged only as ciphertext on sender until ACK
-- [x] Outbox holds ciphertext only
+- [x] **Files:** plaintext staging (`file_crypto_v` ≥ 3) — no AES-to-disk (corp LAN; reduces AV ransomware false positives). Legacy AES file transfers (`file_crypto_v` 1–2) can still be opened.
+- [x] Outbox holds message ciphertext only
 
 ## Corporate deployment (necessary)
 
@@ -25,7 +25,9 @@ Corporate LAN / firewall deployments treat the main risks as: bad installers, ru
 
 ## SOC / AV allowlist (false-positive notes)
 
-PeerChat is an E2E LAN messenger. File transfer **encrypts chunks for transit** and decrypts into the user’s download folder. Behavioral AV/EDR can mis-label that as ransomware. It is **not** ransomware: originals are not overwritten, user folders are not mass-encrypted, and there is no ransom demand.
+PeerChat is a LAN messenger. **New file transfers do not AES-encrypt user files on disk**; chunks under AppData `staging\` are plaintext copies for peer pull. Transport privacy is **peer TLS**. Behavioral AV may still watch bulk file copy + network serve — allowlist by path/hash if needed.
+
+It is **not** ransomware: originals are not overwritten, user folders are not mass-encrypted, and there is no ransom demand.
 
 ### Expected process / network
 
@@ -45,22 +47,23 @@ Under the Tauri app data dir (typically `%LOCALAPPDATA%\com.peerchat.app\`):
 
 | Path | Purpose |
 |------|---------|
-| `staging\<file_id>\` | Encrypted outbound chunks (`.chunk` / `.nonce`) — peer-compatible layout |
-| `incoming\*.peerchat-download` | Partial inbound plaintext rebuild before rename into Downloads |
+| `staging\<file_id>\` | Outbound file chunks (`.chunk` / `.nonce=plain`) — plaintext for `file_crypto_v` ≥ 3 |
+| `incoming\*.peerchat-download` | Partial inbound downloads before rename into Downloads |
 | `staging\PURPOSE.txt` / `incoming\PURPOSE.txt` | Human-readable “this is PeerChat transfer data” marker |
 | `captures\` | Screenshot & Annotate temps |
 
-Sender **reads** the user’s source file and writes ciphertext only under `staging\`. `delete_local_file_copy` only removes files under PeerChat-owned roots (downloads / app data), never arbitrary Documents paths.
+Sender **reads** the user’s source file and writes staging copies only under `staging\`. `delete_local_file_copy` only removes files under PeerChat-owned roots (downloads / app data), never arbitrary Documents paths.
 
 ### Allowlist guidance
 
 1. Allowlist by install path and/or file hash from your trusted distribution channel.
 2. Allow outbound/inbound for the ports above on domain/private profiles.
-3. Treat AES-GCM staging + `*.peerchat-download` finalize as **known E2E transfer behavior**, not ransomware.
+3. Treat AppData `staging` / `incoming` + TLS file pull as **known LAN file-share behavior**, not ransomware.
 4. Unsigned builds lower reputation scores — code signing (when available) further reduces SmartScreen/AV noise; until then, distribute only from the internal share.
 
 ## Limits
 
+- File contents on disk in staging are readable to anyone with access to that AppData (rely on OS ACLs + corp disk encryption).
 - Metadata visible to peers you chat with (who, when).
 - Malicious peers can refuse delivery or serve bad chunks — verify fingerprints out-of-band.
 - Distribute installers from a trusted channel.

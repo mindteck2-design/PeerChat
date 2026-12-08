@@ -194,6 +194,8 @@ export function mimeForName(name: string) {
 export function canPreviewFileName(name: string) {
   const ext = extOfName(name);
   if (!ext) return false;
+  // Internal folder-transfer markers — never preview as a single file.
+  if (ext === "pcdir" || ext === "pcfolder") return false;
   const previewable = new Set([
     "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico",
     "pdf",
@@ -202,6 +204,31 @@ export function canPreviewFileName(name: string) {
     "txt", "csv", "json", "md", "log", "html", "htm", "xml",
   ]);
   return previewable.has(ext);
+}
+
+/** Wire/meta name uses `.pcdir` / `.pcfolder`; UI should show `Name/`. */
+export function normalizeTransferDisplayName(name: string): string {
+  const n = (name || "").trim();
+  if (n.endsWith(".pcdir")) return `${n.slice(0, -".pcdir".length)}/`;
+  if (n.endsWith(".pcfolder")) return `${n.slice(0, -".pcfolder".length)}/`;
+  return n;
+}
+
+export function isRawFolderTransferName(name: string): boolean {
+  return (name || "").endsWith(".pcdir");
+}
+
+export function isTarFolderTransferName(name: string): boolean {
+  return (name || "").endsWith(".pcfolder");
+}
+
+/** Folder basename for extract/finalize (strips marker or trailing slash). */
+export function folderTransferBaseName(name: string): string {
+  const n = (name || "").trim();
+  if (n.endsWith(".pcdir")) return n.slice(0, -".pcdir".length) || "folder";
+  if (n.endsWith(".pcfolder")) return n.slice(0, -".pcfolder".length) || "folder";
+  if (n.endsWith("/")) return n.slice(0, -1) || "folder";
+  return n || "folder";
 }
 
 export function lastSeenLabel(iso?: string | null) {

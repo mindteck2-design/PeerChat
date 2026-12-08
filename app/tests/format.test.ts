@@ -7,12 +7,23 @@ import {
   formatPreviewTime,
   truncate,
   conversationPreviewLine,
+  normalizeTransferDisplayName,
+  folderTransferBaseName,
+  isRawFolderTransferName,
 } from "../src/shared/format.ts";
 
 test("truncate shortens strings correctly with ellipsis", () => {
   assert.strictEqual(truncate("hello world", 5), "hello…");
   assert.strictEqual(truncate("short", 10), "short");
   assert.strictEqual(truncate("", 5), "");
+});
+
+test("normalizeTransferDisplayName hides .pcdir/.pcfolder markers", () => {
+  assert.strictEqual(normalizeTransferDisplayName("Docs.pcdir"), "Docs/");
+  assert.strictEqual(normalizeTransferDisplayName("Docs.pcfolder"), "Docs/");
+  assert.strictEqual(normalizeTransferDisplayName("photo.png"), "photo.png");
+  assert.ok(isRawFolderTransferName("Docs.pcdir"));
+  assert.strictEqual(folderTransferBaseName("Docs.pcdir"), "Docs");
 });
 
 test("avatarColor generates deterministic color for names", () => {

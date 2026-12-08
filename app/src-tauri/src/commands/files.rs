@@ -64,7 +64,10 @@ pub fn create_outgoing_file(
     if chunk_count <= 0 || chunk_count > MAX_CHUNKS {
         return Err(format!("chunk_count must be 1..{MAX_CHUNKS}"));
     }
-    let crypto_v = file_crypto_v.unwrap_or(2).clamp(1, 2);
+    // 1–2 = legacy AES-GCM chunks; 3+ = plaintext staging (corp LAN / TLS only).
+    let crypto_v = file_crypto_v
+        .unwrap_or(crate::util::FILE_CRYPTO_PLAIN)
+        .clamp(1, crate::util::FILE_CRYPTO_PLAIN);
     let file_id = uuid::Uuid::new_v4().to_string();
     let staging = resolve_staging_dir(&app, &file_id)?;
     std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
@@ -144,8 +147,9 @@ pub struct StageOutgoingResult {
     pub chunk_count: u32,
 }
 
-/// Native path staging: read → AES-GCM (v2 AAD) → staging dir. Avoids JS Base64 IPC.
-/// Runs on a blocking pool so encrypt/disk work cannot freeze the WebView.
+/// Native path staging: read → plaintext chunks in staging dir (no AES).
+/// `content_key_b64` is ignored (kept for IPC compatibility with older frontends).
+/// Runs on a blocking pool so disk work cannot freeze the WebView.
 #[tauri::command]
 pub async fn stage_outgoing_from_path(
     app: AppHandle,
@@ -154,12 +158,7 @@ pub async fn stage_outgoing_from_path(
     path: String,
     content_key_b64: String,
 ) -> Result<StageOutgoingResult, String> {
-    let content_key = base64::engine::general_purpose::STANDARD
-        .decode(content_key_b64.trim())
-        .map_err(|e| e.to_string())?;
-    if content_key.len() != 32 {
-        return Err("content key must be 32 bytes".into());
-    }
+    let _ = content_key_b64;
 
     let src = PathBuf::from(&path);
     if !src.is_file() {
@@ -241,17 +240,15 @@ pub async fn stage_outgoing_from_path(
                 }
                 let plain = &buf[..filled];
                 hasher.update(plain);
-                let (nonce_b64, ciphertext) =
-                    peer_http::encrypt_file_chunk(&content_key, plain, Some(index))?;
-                if ciphertext.len() > MAX_CHUNK_BYTES {
+                if plain.len() > MAX_CHUNK_BYTES {
                     return Err(format!(
-                        "encrypted chunk exceeds {}",
+                        "chunk exceeds {}",
                         format_bytes(MAX_CHUNK_BYTES as u64)
                     ));
                 }
-                std::fs::write(dir.join(format!("{index}.chunk")), &ciphertext).map_err(explain_io)?;
-                std::fs::write(dir.join(format!("{index}.nonce")), nonce_b64.as_bytes())
-                    .map_err(explain_io)?;
+                // Plaintext staging — avoids AV "unauthorized encryption" heuristics.
+                std::fs::write(dir.join(format!("{index}.chunk")), plain).map_err(explain_io)?;
+                std::fs::write(dir.join(format!("{index}.nonce")), b"plain").map_err(explain_io)?;
                 bytes_written += filled as u64;
                 index += 1;
                 // Throttle UI events (~4 Hz) so large files don't flood the WebView.
@@ -324,14 +321,9 @@ pub async fn stage_outgoing_folder(
     total_files: Option<u64>,
     total_bytes: Option<u64>,
 ) -> Result<StageOutgoingResult, String> {
-    let content_key = base64::engine::general_purpose::STANDARD
-        .decode(content_key_b64.trim())
-        .map_err(|e| e.to_string())?;
-    if content_key.len() != 32 {
-        return Err("content key must be 32 bytes".into());
-    }
-    let mut key_arr = [0u8; 32];
-    key_arr.copy_from_slice(&content_key);
+    // Key unused for plaintext folder staging (file_crypto_v >= 3).
+    let _ = content_key_b64;
+    let key_arr = [0u8; 32];
 
     let src = PathBuf::from(&folder_path);
     if !src.is_dir() {
@@ -596,12 +588,6 @@ pub async fn download_file_stream(
     from_index: u32,
     folder_name: Option<String>,
 ) -> Result<Value, String> {
-    let content_key = base64::engine::general_purpose::STANDARD
-        .decode(content_key_b64.trim())
-        .map_err(|e| e.to_string())?;
-    if content_key.len() != 32 {
-        return Err("invalid content key".into());
-    }
     let (temp_path, total_chunks, crypto_v, expected) = {
         let conn = state.db.lock();
         let prog = db::get_receive_progress(&conn, &file_id)?.ok_or("receive not started")?;
@@ -611,6 +597,18 @@ pub async fn download_file_stream(
         let total = meta["chunk_count"].as_i64().unwrap_or(0).max(0) as u32;
         let crypto_v = meta["file_crypto_v"].as_i64().unwrap_or(1);
         (PathBuf::from(temp), total, crypto_v, expected)
+    };
+    let content_key = if crypto_v >= crate::util::FILE_CRYPTO_PLAIN {
+        let _ = &content_key_b64;
+        vec![0u8; 32]
+    } else {
+        let key = base64::engine::general_purpose::STANDARD
+            .decode(content_key_b64.trim())
+            .map_err(|e| e.to_string())?;
+        if key.len() != 32 {
+            return Err("invalid content key".into());
+        }
+        key
     };
     if folder_name.is_none() && from_index as i64 != expected {
         return Err(format!("expected chunk {expected}, got {from_index}"));
@@ -1269,6 +1267,12 @@ pub fn finalize_file_receive(
     file_id: String,
     filename: String,
 ) -> Result<String, String> {
+    let lower = filename.to_ascii_lowercase();
+    if lower.ends_with(".pcdir") || lower.ends_with(".pcfolder") {
+        return Err(
+            "folder transfers must be unpacked (refusing to save a .pcdir/.pcfolder blob)".into(),
+        );
+    }
     let temp = {
         let conn = state.db.lock();
         let prog = db::get_receive_progress(&conn, &file_id)?.ok_or("receive not started")?;

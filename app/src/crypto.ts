@@ -238,6 +238,18 @@ export async function decryptWithGroupKey(
   return new TextDecoder().decode(cipher.decrypt(fromB64(msg.ciphertext)));
 }
 
+/** LAN-only file transfer: no AES on disk/wire for new sends (TLS still encrypts transport). */
+export const FILE_CRYPTO_PLAIN = 3;
+
+export function fileUsesPlaintext(cryptoV: number | null | undefined): boolean {
+  return (Number(cryptoV) || 0) >= FILE_CRYPTO_PLAIN;
+}
+
+/** Dummy 32-byte key for Rust IPC that still expects a content-key arg on stage/download. */
+export function plainFileContentKey(): Uint8Array {
+  return new Uint8Array(32);
+}
+
 export async function prepareFileEncryption(
   identity: Identity,
   recipientPubs: Record<string, string>
@@ -287,12 +299,36 @@ export function createSha256() {
   return sha256.create();
 }
 
-/** Encrypt filename with the same content key as file chunks. */
+/** Encrypt filename with the same content key as file chunks (legacy file_crypto_v 1–2). */
 export function encryptFilename(contentKey: Uint8Array, filename: string) {
   const nonce = randomBytes(12);
   const cipher = gcm(contentKey, nonce);
   const ct = cipher.encrypt(new TextEncoder().encode(filename));
   return { nonce: b64(nonce), ciphertext: b64(ct) };
+}
+
+/** Plain filename metadata for file_crypto_v >= 3 (stored in enc_filename column). */
+export function plainFilenameMeta(filename: string) {
+  return { nonce: "", ciphertext: filename };
+}
+
+export function resolveStoredFilename(
+  cryptoV: number | null | undefined,
+  encFilename: string,
+  filenameNonce: string,
+  wrappedKeys: Record<string, { eph_pub: string; nonce: string; wrapped: string }>,
+  myUserId: string,
+  identity: Identity
+): string {
+  if (fileUsesPlaintext(cryptoV)) {
+    return encFilename || "file.bin";
+  }
+  try {
+    const key = unwrapContentKey(wrappedKeys, myUserId, identity);
+    return decryptFilename(key, filenameNonce, encFilename);
+  } catch {
+    return "file.bin";
+  }
 }
 
 export function newContentHasher() {

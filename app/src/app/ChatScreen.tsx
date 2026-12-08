@@ -126,22 +126,23 @@ import {
 } from "../MediaAlbum";
 import {
   CHUNK_SIZE,
+  FILE_CRYPTO_PLAIN,
   b64,
   createGroupKey,
   decryptChunk,
-  decryptFilename,
   decryptMessage,
   decryptWithGroupKey,
+  fileUsesPlaintext,
   finishHasher,
   newContentHasher,
-  encryptChunk,
-  encryptFilename,
   encryptMessage,
   encryptWithGroupKey,
   exportPublic,
   fingerprintPublic,
   fromB64,
-  prepareFileEncryption,
+  plainFileContentKey,
+  plainFilenameMeta,
+  resolveStoredFilename,
   unwrapContentKey,
   unwrapGroupKey,
   wrapGroupKeyForMembers,
@@ -209,12 +210,16 @@ import {
   canPreviewFileName,
   conversationPreviewLine,
   dayKey,
+  folderTransferBaseName,
   formatBytes,
   formatClock,
   formatDay,
   formatPreviewTime,
+  isRawFolderTransferName,
+  isTarFolderTransferName,
   lastSeenLabel,
   mimeForName,
+  normalizeTransferDisplayName,
   truncate,
 } from "../shared/format";
 import { PeerAvatar } from "../shared/PeerAvatar";
@@ -2538,15 +2543,7 @@ export function ChatScreen({
     let fileId: string | undefined;
     try {
       const memberIds = await peerApi.memberIds(conversationId);
-      const pubs: Record<string, string> = {
-        [profile.id]: exportPublic(identity).x25519_public,
-      };
-      for (const mid of memberIds) {
-        const p = peers.find((x) => x.user_id === mid);
-        if (p) pubs[mid] = p.x25519_public;
-      }
-      const { contentKey, wrapped_keys } = await prepareFileEncryption(identity, pubs);
-      const nameEnc = encryptFilename(contentKey, archiveFileName);
+      const nameEnc = plainFilenameMeta(archiveFileName);
 
       const created = await peerApi.createOutgoingFile({
         conversationId,
@@ -2554,9 +2551,9 @@ export function ChatScreen({
         filenameNonce: nameEnc.nonce,
         sizeBytes: estimatedTarBytes,
         chunkCount,
-        wrappedKeys: wrapped_keys,
+        wrappedKeys: {},
         originalPath: folderPath,
-        fileCryptoV: 2,
+        fileCryptoV: FILE_CRYPTO_PLAIN,
       });
 
       fileId = created.file_id;
@@ -2641,7 +2638,7 @@ export function ChatScreen({
         const staged = await peerApi.stageOutgoingFolder(
           fileId,
           folderPath,
-          b64(contentKey),
+          b64(plainFileContentKey()),
           folderMeta.total_files,
           folderMeta.total_bytes
         );
@@ -4167,24 +4164,16 @@ export function ChatScreen({
     const startedMs = Date.now();
     try {
       const memberIds = await peerApi.memberIds(conversationId);
-      const pubs: Record<string, string> = {
-        [profile.id]: exportPublic(identity).x25519_public,
-      };
-      for (const mid of memberIds) {
-        const p = peers.find((x) => x.user_id === mid);
-        if (p) pubs[mid] = p.x25519_public;
-      }
-      const { contentKey, wrapped_keys } = await prepareFileEncryption(identity, pubs);
-      const nameEnc = encryptFilename(contentKey, name);
+      const nameEnc = plainFilenameMeta(name);
       const created = await peerApi.createOutgoingFile({
         conversationId,
         encFilename: nameEnc.ciphertext,
         filenameNonce: nameEnc.nonce,
         sizeBytes: size,
         chunkCount,
-        wrappedKeys: wrapped_keys,
+        wrappedKeys: {},
         originalPath: file instanceof File ? (file as File & { path?: string }).path || null : file.path,
-        fileCryptoV: 2,
+        fileCryptoV: FILE_CRYPTO_PLAIN,
       });
       fileId = created.file_id;
       setFileNames((s) => ({ ...s, [fileId!]: name }));
@@ -4254,7 +4243,7 @@ export function ChatScreen({
           const staged = await peerApi.stageOutgoingFromPath(
             fileId,
             pickedPath,
-            b64(contentKey)
+            b64(plainFileContentKey())
           );
           if (abortSendRef.current) throw new Error("aborted");
           sentBytes = Number(staged.bytes_written) || size;
@@ -4282,8 +4271,7 @@ export function ChatScreen({
             i * CHUNK_SIZE
           );
           hasher.update(buf);
-          const { nonce, ciphertextB64 } = encryptChunk(contentKey, buf, i);
-          await peerApi.writeFileChunk(fileId, i, ciphertextB64, nonce);
+          await peerApi.writeFileChunk(fileId, i, b64(buf), "plain");
           sentBytes += buf.length;
           if (i === 0 || i + 1 === chunkCount || (i + 1) % 4 === 0) {
             const snap: OutgoingFileState = {
@@ -4451,22 +4439,29 @@ export function ChatScreen({
     abortOpenRef.current = false;
     const file = await peerApi.getFile(fileId);
     if (!file) throw new Error("File metadata missing");
-    const key = unwrapContentKey(file.wrapped_keys, profile.id, identity);
-    let name = "file.bin";
-    try {
-      name = decryptFilename(key, file.filename_nonce, file.enc_filename);
-    } catch {
-      /* keep fallback */
-    }
+    const cryptoV = Number(file.file_crypto_v) || 1;
+    const plainFile = fileUsesPlaintext(cryptoV);
+    const name = normalizeTransferDisplayName(
+      resolveStoredFilename(
+        cryptoV,
+        file.enc_filename,
+        file.filename_nonce,
+        file.wrapped_keys || {},
+        profile.id,
+        identity
+      )
+    );
     if (file.local_path) {
       try {
         return { file, name, data: fromB64(await peerApi.readLocalFile(fileId)) };
       } catch {
-        // The file may have moved; fall back to the encrypted chat copy.
+        // The file may have moved; fall back to the staged chat copy.
       }
     }
     const totalChunks = Math.max(1, Number(file.chunk_count) || 1);
-    const cryptoV = Number(file.file_crypto_v) || 1;
+    const legacyKey = plainFile
+      ? null
+      : unwrapContentKey(file.wrapped_keys || {}, profile.id, identity);
     setIncomingFile({
       fileId,
       conversationId: active?.id,
@@ -4482,13 +4477,16 @@ export function ChatScreen({
       const batch = await peerApi.fetchFileChunks(fileId, i, n, uploaderId);
       for (const chunk of batch) {
         const idx = Number(chunk.index ?? i);
+        const raw = fromB64(chunk.data_b64);
         parts.push(
-          decryptChunk(
-            key,
-            chunk.nonce,
-            fromB64(chunk.data_b64),
-            cryptoV >= 2 ? idx : undefined
-          )
+          plainFile
+            ? raw
+            : decryptChunk(
+                legacyKey!,
+                chunk.nonce,
+                raw,
+                cryptoV >= 2 ? idx : undefined
+              )
         );
         i = idx + 1;
         if (i === 1 || i === totalChunks || i % 4 === 0) {
@@ -4692,12 +4690,22 @@ export function ChatScreen({
     try {
       const file = await peerApi.getFile(fileId);
       if (!file) throw new Error("File metadata missing");
-      const key = unwrapContentKey(file.wrapped_keys, profile.id, identity);
-      try {
-        name = decryptFilename(key, file.filename_nonce, file.enc_filename);
-      } catch {
-        name = "file.bin";
-      }
+      const cryptoV = Number(file.file_crypto_v) || 1;
+      const plainFile = fileUsesPlaintext(cryptoV);
+      const storedName = resolveStoredFilename(
+        cryptoV,
+        file.enc_filename,
+        file.filename_nonce,
+        file.wrapped_keys || {},
+        profile.id,
+        identity
+      );
+      // Meta keeps `.pcdir`; UI/Downloads must show `Folder/` not a fake file type.
+      name = normalizeTransferDisplayName(storedName);
+      setFileNames((s) => ({ ...s, [fileId]: name }));
+      const key = plainFile
+        ? plainFileContentKey()
+        : unwrapContentKey(file.wrapped_keys || {}, profile.id, identity);
       if (file.local_path) {
         try {
           const revealed = await peerApi.openLocalFile(fileId);
@@ -4708,9 +4716,8 @@ export function ChatScreen({
         }
       }
       const totalChunks = Math.max(1, Number(file.chunk_count) || 1);
-      const cryptoV = Number(file.file_crypto_v) || 1;
-      const isRawFolder = name.endsWith(".pcdir");
-      const isTarFolder = name.endsWith(".pcfolder");
+      const isRawFolder = isRawFolderTransferName(storedName);
+      const isTarFolder = isTarFolderTransferName(storedName);
       const progress = await peerApi.beginFileReceive(fileId);
       let next = isRawFolder ? 0 : Number(progress.next_index) || 0;
       const convId = active?.id;
@@ -4747,7 +4754,7 @@ export function ChatScreen({
         try {
           let lastUi = 0;
           if (isRawFolder) {
-            const folderName = name.slice(0, -".pcdir".length);
+            const folderName = folderTransferBaseName(storedName);
             let lastFolderUi = 0;
             unlistenFolder = await listen<{
               file_id: string;
@@ -4904,12 +4911,15 @@ export function ChatScreen({
             if (abortOpenRef.current) {
               throw new Error(cancelReceiveRef.current ? "aborted" : "paused");
             }
-            const plain = decryptChunk(
-              key,
-              chunk.nonce,
-              fromB64(chunk.data_b64),
-              cryptoV >= 2 ? idx : undefined
-            );
+            const raw = fromB64(chunk.data_b64);
+            const plain = plainFile
+              ? raw
+              : decryptChunk(
+                  key,
+                  chunk.nonce,
+                  raw,
+                  cryptoV >= 2 ? idx : undefined
+                );
             await peerApi.appendFileReceive(fileId, idx, b64(plain));
             i = idx + 1;
             setIncomingFile({
@@ -4940,7 +4950,7 @@ export function ChatScreen({
       if (isRawFolder) {
         path = rawFolderPath;
       } else if (isTarFolder) {
-        const folderName = name.slice(0, -".pcfolder".length);
+        const folderName = folderTransferBaseName(storedName);
         let unlistenUnpack: (() => void) | undefined;
         let lastUnpackUi = 0;
         try {
@@ -4981,6 +4991,15 @@ export function ChatScreen({
           unlistenUnpack?.();
         }
       } else {
+        // Never persist internal folder markers as a real Downloads file.
+        if (
+          isRawFolderTransferName(name) ||
+          isTarFolderTransferName(name) ||
+          isRawFolderTransferName(storedName) ||
+          isTarFolderTransferName(storedName)
+        ) {
+          throw new Error("Folder transfer did not complete — try Download again");
+        }
         path = await peerApi.finalizeFileReceive(fileId, name);
       }
       // Record local path so the UI immediately knows this file is saved.

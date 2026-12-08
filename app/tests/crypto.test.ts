@@ -16,6 +16,10 @@ import {
   decryptWithGroupKey,
   encryptFilename,
   decryptFilename,
+  FILE_CRYPTO_PLAIN,
+  fileUsesPlaintext,
+  plainFilenameMeta,
+  resolveStoredFilename,
 } from "../src/crypto.ts";
 
 test("generateIdentity creates valid x25519 and ed25519 keypairs", () => {
@@ -210,4 +214,22 @@ test("Filename encryption and decryption", () => {
   assert.notStrictEqual(ciphertext, filename);
   const decrypted = decryptFilename(key, nonce, ciphertext);
   assert.strictEqual(decrypted, filename);
+});
+
+test("Plain file_crypto_v stores filename without AES", () => {
+  assert.ok(fileUsesPlaintext(FILE_CRYPTO_PLAIN));
+  assert.ok(!fileUsesPlaintext(2));
+  const meta = plainFilenameMeta("notes.txt");
+  assert.strictEqual(meta.ciphertext, "notes.txt");
+  assert.strictEqual(meta.nonce, "");
+  const id = generateIdentity();
+  const name = resolveStoredFilename(
+    FILE_CRYPTO_PLAIN,
+    meta.ciphertext,
+    meta.nonce,
+    {},
+    "me",
+    id
+  );
+  assert.strictEqual(name, "notes.txt");
 });

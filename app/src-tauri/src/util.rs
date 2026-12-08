@@ -364,16 +364,19 @@ pub(crate) fn sha256_file(path: &std::path::Path) -> Result<String, String> {
 const TRANSFER_PURPOSE_TXT: &str = "\
 PeerChat transfer workspace (not ransomware)\r\n\
 \r\n\
-This folder holds PeerChat end-to-end file-transfer data only:\r\n\
-  staging\\  — encrypted outbound chunks for LAN peers (AES-256-GCM)\r\n\
+This folder holds PeerChat LAN file-transfer data only (plaintext staging):\r\n\
+  staging\\  — outbound chunks for peers (no AES; transport uses peer TLS)\r\n\
   incoming\\ — partial downloads (*.peerchat-download) before finalize\r\n\
 \r\n\
-Ciphertext is written here for transit privacy. PeerChat never encrypts your\r\n\
-Documents/Desktop in place, never renames your originals, and never demands payment.\r\n\
-Source files you attach are read-only copied into staging; they are not overwritten.\r\n\
+PeerChat does not encrypt your Documents/Desktop in place, does not rename\r\n\
+your originals, and never demands payment. Source files are read-only copied\r\n\
+into staging; they are not overwritten.\r\n\
 \r\n\
 See SECURITY.md in the PeerChat distribution for SOC allowlist notes.\r\n\
 ";
+
+/// file_crypto_v >= 3: plaintext chunks + plain filename (corp LAN; TLS only).
+pub(crate) const FILE_CRYPTO_PLAIN: i64 = 3;
 
 /// Ensure `PURPOSE.txt` exists under a transfer root (`staging` or `incoming`).
 pub(crate) fn ensure_transfer_purpose_marker(transfer_root: &Path) {
